@@ -28,6 +28,9 @@ upload_source_maps = true
 # Workers Logs：排查 /api/* 的 500 时有用。
 [observability]
 enabled = true
+# 头部采样率：1 = 记录 100% 的请求（这也是默认值，写出来是为了明确意图）。
+# Cloudflare 按「实际记录并保留的请求数」计费；流量大了可以调低（如 0.1）来省日志费用。
+head_sampling_rate = 1
 
 # worker.js 固定使用绑定名 BF6_HISTORY（KV namespace）。
 # id 必须换成你自己的 namespace id（Cloudflare Dashboard → Storage & databases → KV）。
