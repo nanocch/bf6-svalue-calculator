@@ -25,9 +25,15 @@ const EA_RECORD_PREFIX = `${RECORD_PREFIX}ea/`;
 const EA_LEGACY_HASHED_PREFIX = `${EA_RECORD_PREFIX}h/`;
 const LEGACY_RECORD_PREFIX = `${RECORD_PREFIX}legacy/`;
 const LEGACY_HISTORY_KEY = "history.json";
-// 后台汇总文件：只给后台/运维看，前端不读取，也不参与 /api/history。
+// 读路径快照：/api/history 直接返回它，不再每次刷新都 KV.list。
+// records/ 下的分键记录才是真源，快照只是物化的读模型：保存/删除后从真源重建，
+// 因此并发覆盖最多让某条记录晚一点出现，不会丢数据。
 const BACKUP_KEY = "backup.json";
-const BACKUP_VERSION = 1;
+// 快照结构版本：升到 2 后，旧版本或手工放入的快照会被判为无效并触发一次重建。
+const BACKUP_VERSION = 2;
+// 同一个 key 每秒只能写 1 次：重建写入失败时等一拍重试，并重新从真源生成。
+const BACKUP_WRITE_ATTEMPTS = 3;
+const BACKUP_RETRY_DELAY_MS = 1100;
 const KV_BULK_READ_LIMIT = 100;
 const MAX_SAVE_BODY_BYTES = 64 * 1024;
 const MAX_DELETE_BODY_BYTES = 32 * 1024;
@@ -530,6 +536,10 @@ function eaConfigure(env) {
     eaMacKeyPromise = null;
   }
 
+  return eaConfigured();
+}
+
+function eaConfigured() {
   return (
     EA_CRYPTO_SECRET.length >= EA_CRYPTO_SECRET_MIN_LENGTH &&
     EA_CRYPTO_SECRET !== EA_CRYPTO_SECRET_PLACEHOLDER
@@ -955,11 +965,53 @@ async function deleteRecords(kv, items) {
   return [...deletedIds];
 }
 
-// ===== 后台数据汇总（backup.json）=====
-// 只做后台汇总，页面不读取：每次保存或删除后重建，内容始终是当前全部记录。
-// 位置是根 key，不在 records/ 下，所以不会被 /api/history 当成记录返回。
+// ===== 读取快照（backup.json）=====
+// records/ 下的分键记录是真源，backup.json 只是物化的读模型：
+//   - /api/history 直接返回它：1 次 get，不再 list、不再逐条读；
+//   - 每次保存/删除后从真源重建并整包写回：1 次 list + 批量读 + 1 次写。
+// 位置是根 key，不在 records/ 下，不会被当成历史记录。
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// 读取快照；缺失、损坏或版本不符时返回 null，由调用方回退到全量读取并重建。
+async function readBackupSnapshot(kv) {
+  let raw;
+
+  try {
+    raw = await kv.get(BACKUP_KEY);
+  } catch {
+    return null;
+  }
+
+  if (!raw) return null;
+
+  let snapshot;
+
+  try {
+    snapshot = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    Array.isArray(snapshot) ||
+    snapshot.version !== BACKUP_VERSION ||
+    !Array.isArray(snapshot.records)
+  ) {
+    return null;
+  }
+
+  return snapshot;
+}
 
 async function buildBackupSnapshot(kv) {
+  // 旧版 history.json 数组先迁移成独立 key，否则快照会缺这些记录。
+  await ensureLegacyMigrated(kv);
+
   const names = await listRecordNames(kv);
   const records = [];
 
@@ -971,25 +1023,43 @@ async function buildBackupSnapshot(kv) {
       let record;
 
       try {
-        record = JSON.parse(values.get(name));
+        record = sanitizeRecord(
+          JSON.parse(values.get(name))
+        );
       } catch {
         // 汇总时跳过损坏的单条记录。
         continue;
       }
 
-      if (
-        !record ||
-        typeof record !== "object" ||
-        Array.isArray(record)
-      ) {
-        continue;
+      if (!record) continue;
+
+      // 旧记录里若还留着明文 EA ID：快照不返回明文，并顺手加密回写记录。
+      if (record.eaId) {
+        if (eaConfigured()) {
+          const sealed = await eaSealRecord(
+            record,
+            record.eaId
+          );
+
+          try {
+            await kv.put(name, JSON.stringify(sealed));
+          } catch {
+            // 回写失败不影响本次快照，下次重建还会尝试。
+          }
+
+          record = sanitizeRecord(sealed) || record;
+        } else {
+          // 没有主密钥时无法加密，至少不要把明文写进快照。
+          record = { ...record };
+          delete record.eaId;
+        }
       }
 
       records.push({ ...record, key: name });
     }
   }
 
-  // 最新的排在前面，方便直接在 KV 控制台里看。
+  // 最新的排在前面，和历史页的默认顺序一致。
   records.sort((a, b) => recordTime(b) - recordTime(a));
 
   return {
@@ -1001,11 +1071,24 @@ async function buildBackupSnapshot(kv) {
 }
 
 async function refreshBackup(kv) {
-  const snapshot = await buildBackupSnapshot(kv);
+  let snapshot = await buildBackupSnapshot(kv);
+  let payload = JSON.stringify(snapshot);
 
-  await kv.put(BACKUP_KEY, JSON.stringify(snapshot));
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await kv.put(BACKUP_KEY, payload);
+      return snapshot;
+    } catch (error) {
+      // 同一个 key 每秒只能写 1 次：等一拍后重新从真源重建，
+      // 让这次写入包含这期间的新记录，而不是重放一份旧快照。
+      if (attempt >= BACKUP_WRITE_ATTEMPTS) throw error;
 
-  return snapshot;
+      await sleep(BACKUP_RETRY_DELAY_MS);
+
+      snapshot = await buildBackupSnapshot(kv);
+      payload = JSON.stringify(snapshot);
+    }
+  }
 }
 
 // 同一 Worker isolate 内串行刷新备份，避免并发保存/删除时较早启动的全量快照
@@ -1105,14 +1188,40 @@ async function handleTracker(request, url) {
   return proxyTracker(url);
 }
 
-async function handleHistory(request, env) {
+async function handleHistory(request, env, ctx) {
   if (request.method !== "GET") {
     return methodNotAllowed();
   }
 
-  return jsonResponse(
-    await listRecords(env.BF6_HISTORY)
-  );
+  const kv = env.BF6_HISTORY;
+  const snapshot = await readBackupSnapshot(kv);
+
+  // 正常路径：只读一次快照，不 list、不逐条读。
+  if (snapshot) {
+    return jsonResponse(snapshot.records, 200, {
+      "X-History-Source": "snapshot",
+      "X-Snapshot-Updated-At": snapshot.updatedAt || ""
+    });
+  }
+
+  // 快照缺失/损坏/版本过旧：退回全量读取（顺带迁移旧格式），并后台重建快照。
+  const records = await listRecords(kv);
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(
+      refreshBackup(kv).catch(error => {
+        console.warn(
+          "快照重建失败",
+          errorDetail(error)
+        );
+        return null;
+      })
+    );
+  }
+
+  return jsonResponse(records, 200, {
+    "X-History-Source": "rebuild"
+  });
 }
 
 async function handleVerifyPassword(request, env) {
@@ -1327,7 +1436,7 @@ async function handleDelete(request, env, ctx) {
       deleteItems
     );
 
-    // 删除后重建后台汇总，失败不影响删除结果。
+    // 删除后重建读路径快照，失败不影响删除结果。
     await queueBackupRefresh(env, ctx);
 
     return jsonResponse({
@@ -1520,25 +1629,24 @@ async function handleSave(request, env, ctx) {
       }
     }
 
-    // count 从现有 backup.json 估算，避免保存后再执行一次 KV.list()。
-    // 新 EA ID +1；更新已有 EA ID 不变。并发写入时 count 可能短暂不精确，
-    // 但 backup.json 会按队列重建，最终以重建结果为准。
+    // count 直接取读路径快照，避免保存后再 list 全表。
+    // 新 EA ID +1；更新已有 EA ID 不变。并发写入时可能短暂不精确，
+    // 快照重建后以文件里的 count 为准。
     let count = null;
 
     try {
-      const previousBackup = await env.BF6_HISTORY.get(
-        BACKUP_KEY,
-        "json"
+      const snapshot = await readBackupSnapshot(
+        env.BF6_HISTORY
       );
 
-      if (Number.isFinite(Number(previousBackup?.count))) {
-        count = Number(previousBackup.count) + (existing ? 0 : 1);
+      if (snapshot) {
+        count = snapshot.records.length + (existing ? 0 : 1);
       }
     } catch {
       count = null;
     }
 
-    // 保存后排队重建后台汇总，失败不影响保存结果。
+    // 保存后排队重建读路径快照，失败不影响保存结果。
     await queueBackupRefresh(env, ctx);
 
     return jsonResponse({
@@ -1620,10 +1728,13 @@ export default {
       );
     }
 
+    // 每个请求都先注入 Secret：/api/delete、/api/backup 也会读写记录。
+    const eaReady = eaConfigure(env);
+
     // 加密接口依赖 Worker Secret。缺配置时直接给出可操作的 503，
     // 而不是让每条记录都抛“服务器内部错误”。
     if (
-      !eaConfigure(env) &&
+      !eaReady &&
       (url.pathname === "/api/history" ||
         url.pathname === "/api/save")
     ) {
@@ -1640,7 +1751,7 @@ export default {
           return await handleTracker(request, url);
 
         case "/api/history":
-          return await handleHistory(request, env);
+          return await handleHistory(request, env, ctx);
 
         case "/api/verify-password":
           return await handleVerifyPassword(request, env);
