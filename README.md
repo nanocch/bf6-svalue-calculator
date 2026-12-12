@@ -182,7 +182,9 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 ### 防抖与限流
 
 - 前端：「刷新历史」有 3 秒冷却，冷却期间按钮保持禁用，连点不会重复请求 `/api/history`；首次切到历史 Tab 的自动加载只触发一次，失败后需手动点「查询历史」重试；「查询并填入」0.8 秒、「保存当前记录」1.5 秒、「删除选中」1.5 秒内只接受一次触发；历史搜索框输入仍是 220ms 防抖。
-- Worker：按 IP + 路径做 60 秒固定窗口限流——`/api/history` 60 次、`/api/save` 20 次、`/api/delete` 10 次、`/api/backup` 5 次、`/api/verify-password` 10 次、`/api/formula` 120 次、`/api/v2/search` 与 `/api/v2/profile` 各 60 次。超出返回 `429`、`Retry-After: 60` 和 `{ "error": "请求过于频繁，请稍后再试" }`；`OPTIONS` 预检不受限。
+- Worker：按 IP + 路径做 60 秒固定窗口限流——`/api/history` 30 次、`/api/save` 20 次、`/api/delete` 10 次、`/api/backup` 5 次、`/api/verify-password` 10 次、`/api/formula` 120 次、`/api/v2/search` 与 `/api/v2/profile` 各 60 次。超出返回 `429`、`Retry-After: 60` 和 `{ "error": "请求过于频繁，请稍后再试" }`；`OPTIONS` 预检不受限。
+- 触发限流时会输出一条 `console.warn`：`[rate-limit] <IP> <path> <limit>/60s`，可在 Cloudflare Workers Logs 里按 `rate-limit` 搜索；日志包含 IP，属于个人信息，排查后注意保留策略。
+- `wrangler.toml` 已启用 `[observability.logs]`（`invocation_logs = true`、`head_sampling_rate = 1`）和 traces，不需要重复添加；如果是在 Dashboard 手动贴代码部署，需要先在 Dashboard 开启 Workers Logs。
 - 限流优先使用可选的 Cloudflare Rate Limiting 绑定 `RATE_LIMITER`（`env.RATE_LIMITER.limit({ key })`，跨实例生效）；没有配置时退回 Worker 单个 isolate 的内存计数，只能挡住同一实例上的突发请求，重启、换实例或分布式请求会绕过。要真正防滥用，请在 Cloudflare 侧再加 WAF Rate Limiting 规则。
 
 ### 查询与 S 值

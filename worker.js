@@ -90,7 +90,7 @@ function errorDetail(error) {
 // 优先使用 Cloudflare Rate Limiting 绑定（RATE_LIMITER，跨实例生效）；未配置时退回单 isolate 内存计数，
 // 只能挡住同一实例上的突发请求，不是严格防线。要真正防滥用请在 Cloudflare 侧再加 WAF Rate Limiting 规则。
 const RATE_LIMITS = {
-  "/api/history": { limit: 60, windowMs: 60 * 1000 },
+  "/api/history": { limit: 30, windowMs: 60 * 1000 },
   "/api/save": { limit: 20, windowMs: 60 * 1000 },
   "/api/delete": { limit: 10, windowMs: 60 * 1000 },
   "/api/backup": { limit: 5, windowMs: 60 * 1000 },
@@ -1604,6 +1604,15 @@ export default {
     }
 
     if (await isRateLimited(request, env, url.pathname)) {
+      // 触发限流时打印 IP + 路径，方便在 Workers Logs 里按 [rate-limit] 搜索。
+      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+      const rule = RATE_LIMITS[url.pathname];
+
+      console.warn(
+        `[rate-limit] ${ip} ${url.pathname} ` +
+        `${rule ? rule.limit : "?"}/${Math.round((rule?.windowMs || 60000) / 1000)}s`
+      );
+
       return jsonResponse(
         { error: "请求过于频繁，请稍后再试" },
         429,
