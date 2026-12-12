@@ -33,7 +33,8 @@ enabled = true
 # id 必须换成你自己的 namespace id（Cloudflare Dashboard → Storage & databases → KV）。
 [[kv_namespaces]]
 binding = "BF6_HISTORY"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+#id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "4f81a05892d446e485ce091a5b6e54f9"
 
 # 前端静态资源：public/index.html 随 Worker 一起部署，绑定名 ASSETS，
 # worker.js 入口用 env.ASSETS.fetch(request) 兜底返回。
