@@ -1,4 +1,4 @@
-# BF6 玩家查询 & S 值计算器（Cloudflare 版本 v3）
+# BF6 玩家查询 & S 值计算器（版本 v3）
 
 基于 **单 Cloudflare Worker + Static Assets + KV** 的 BF6 玩家数据查询与 S 值计算工具：`public/index.html` 是前端，`worker.js` 是后端，两者部署在同一个 Worker、同一个域名下；历史记录和 S 值公式都保存在 KV 中。页面分为「玩家查询与计算」和「历史记录」两个 Tab；数据编辑与公式配置共用同一个管理员解锁，删除历史是另一个独立的密码解锁。
 
