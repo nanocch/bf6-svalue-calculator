@@ -304,9 +304,9 @@ const statusEl = el('status');
 const historyStatusEl = el('historyStatus');
 const matchesEl = el('matches');
 
-// 部署 Worker 后，把下面地址替换成你的 Worker URL（不要在末尾加 /）
-// 必须替换为你部署后的 Worker 地址。
-const API_BASE = 'https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev';
+// 前端与 Worker 同域部署（Worker + Static Assets），API 走相对路径。
+// 如果以后要把页面单独放到别的域名，再把这里改成 Worker 地址（不要以 / 结尾）。
+const API_BASE = '';
 const API_SEARCH = `${API_BASE}/api/v2/search`;
 const API_PROFILE = `${API_BASE}/api/v2/profile`;
 const API_FORMULA = `${API_BASE}/api/formula`;

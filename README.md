@@ -1,6 +1,6 @@
 # BF6 玩家查询 & S 值计算器（Cloudflare 版本 v2）
 
-基于 Cloudflare Worker + KV + Pages 的 BF6 玩家数据查询与 S 值计算工具：`index.html` 是前端，`worker.js` 是后端，历史记录和 S 值公式都保存在 KV 中。页面分为「玩家查询与计算」和「历史记录」两个 Tab；数据编辑与公式配置共用同一个管理员解锁，删除历史是另一个独立的密码解锁。
+基于 **单 Cloudflare Worker + Static Assets + KV** 的 BF6 玩家数据查询与 S 值计算工具：`public/index.html` 是前端，`worker.js` 是后端，两者部署在同一个 Worker、同一个域名下；历史记录和 S 值公式都保存在 KV 中。页面分为「玩家查询与计算」和「历史记录」两个 Tab；数据编辑与公式配置共用同一个管理员解锁，删除历史是另一个独立的密码解锁。
 
 本版包含群内名称、管理密码编辑锁、全局 S 值公式、按 **EA ID 的确定性密文分键** 保存、必填数据校验，以及按 S 值和保存时间排序。每条历史记录单独存放在 `records/ea/e/<密文>`，不再是明文 EA ID key，也不再把所有记录塞进一个会无限增长的 `history.json`；记录中的 EA ID 与 KV key 使用**同一套** HKDF-SHA256 + AES-256-GCM 方案（v2），页面用同一套代码解密和重算 key，KV key、KV 记录和 `/api/history` 都不包含明文 EA ID。玩家名称统一为 `matchedName`。S 值公式保存在 `config/s-formula`，管理员保存后所有访客统一使用。
 
@@ -8,38 +8,31 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `index.html` | Cloudflare Pages 前端，只上传这个文件（或只包含它的文件夹）。 |
-| `worker.js` | Cloudflare Worker 后端，负责代理 BF6 Tracker 接口、密码校验、按 EA ID 的确定性密文分键读写历史记录，并在保存时用统一方案加密 EA ID。 |
+| `public/index.html` | 前端页面，随 Worker 作为 Static Assets 一起部署，访问 `/` 直接返回。 |
+| `worker.js` | Worker 后端：`/api/*` 接口，负责代理 BF6 Tracker、密码校验、按 EA ID 的确定性密文分键读写历史记录，并在保存时用统一方案加密 EA ID；非 `/api/` 路径交给静态资源。 |
+| `wrangler.toml` | Wrangler 配置：`worker.js` 入口、KV 绑定 `BF6_HISTORY`、`public/` 静态资源目录、兼容日期。 |
+| `package.json` | 项目依赖与脚本：`wrangler`（devDependency）、`npm run dev/check/deploy`。 |
 | `README.md` | 部署和使用说明。 |
-| `build.ps1` | 可选打包脚本：把 `index.html` 复制到 `dist/` 并替换 `API_BASE`，避免每次手改源文件。 |
+| `LICENSE` | MIT 许可证全文。 |
 
-站点图标（favicon 与 apple-touch-icon）以 data URI 内嵌在 `index.html` 的 `<head>` 中：橙色圆角方块 + 深色 S，与页面的 `--accent` 主题色一致。不依赖额外图片文件，因此只上传 `index.html` 时浏览器标签页和 iOS 主屏图标同样生效。
-
-### 敏感信息与占位符
-
-仓库里不保存任何真实部署信息：Worker 地址和 EA ID 加密主密钥都只留占位符，部署前必须换成你自己的值，并且不要把真实值提交回仓库。
-
-| 位置 | 占位符 | 说明 |
-| --- | --- | --- |
-| `index.html` 的 `API_BASE` | `https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev` | 你的 Worker 实际地址；也可以不改源文件，用 `build.ps1 -WorkerUrl` 在打包时替换。 |
-| `worker.js` 与 `index.html` 的 `EA_CRYPTO_SECRET` | `REPLACE_WITH_YOUR_OWN_64_HEX_MASTER_KEY` | 64 位十六进制主密钥，生成示例：`openssl rand -hex 32`。两处必须改成同一个值且逐字一致，否则页面和 Worker 互相解不开，`build.ps1` 也会直接报错。 |
-
-主密钥一旦更换，KV 中已有记录的 EA ID 将无法解密，旧 key 也无法重算；改用新的主密钥相当于放弃旧数据，请先确认。
+站点图标（favicon 与 apple-touch-icon）以 data URI 内嵌在 `public/index.html` 的 `<head>` 中：橙色圆角方块 + 深色 S，与页面的 `--accent` 主题色一致。不依赖额外图片文件，因此不需要额外上传图片，浏览器标签页和 iOS 主屏图标同样生效。
 
 ### 代码结构
 
-项目保持单文件部署，文件内部按区块组织：
+项目保持单文件、单 Worker 部署，文件内部按区块组织：
 
-- `worker.js`：配置 → 通用工具 → 限流 → 记录规范化 → EA 统一加密区块（`EA CRYPTO`）→ KV 历史记录（迁移/读取/删除）→ 后台汇总（`backup.json`）→ 管理员与 Tracker 代理 → 路由处理器（含全局公式读写、手动重建汇总）→ Worker 入口。
-- `index.html`：页面结构/样式 → 状态 → 视图 Tab 切换 → S 值公式（云端读取/管理员保存）→ 通用工具 → EA 统一加密区块（与 `worker.js` 逐字一致）→ 玩家查询 → 历史记录渲染（本地搜索 / 滚动分页）→ 管理员密码锁（数据编辑 / 删除历史各自独立）→ 保存 → 搜索 → 初始化。
-- `build.ps1`：可选打包脚本 → 校验 Worker 地址与 `EA CRYPTO` 区块 → 替换 `API_BASE` → 输出 `dist/index.html`（`-Zip` 时输出 `bf6-pages.zip`）。
+- `worker.js`：配置 → 通用工具 → 限流 → 记录规范化 → EA 统一加密区块（`EA CRYPTO`）→ KV 历史记录（迁移/读取/删除）→ 后台汇总（`backup.json`）→ 管理员与 Tracker 代理 → 路由处理器（含全局公式读写、手动重建汇总）→ Worker 入口（`/api/*` 走接口，其余交给 `env.ASSETS`）。
+- `public/index.html`：页面结构/样式 → 状态 → 视图 Tab 切换 → S 值公式（云端读取/管理员保存）→ 通用工具 → EA 统一加密区块（与 `worker.js` 逐字一致）→ 玩家查询 → 历史记录渲染（本地搜索 / 滚动分页）→ 管理员密码锁（数据编辑 / 删除历史各自独立）→ 保存 → 搜索 → 初始化。
+- `wrangler.toml`：`name` / `main` / `compatibility_date` → `[observability]` → `[[kv_namespaces]]`（`BF6_HISTORY`）→ `[assets]`（`./public`）→ 注释掉的可选限流绑定。
+- `package.json`：`dev`（`wrangler dev`）、`check`（`wrangler deploy --dry-run`）、`deploy`（`wrangler deploy`）三个脚本，`wrangler` 放在 devDependencies。
 
-## 1. 创建 KV namespace
+## 1. KV namespace
+
+已有 KV 就跳过创建，直接把它的 id 填进 `wrangler.toml`；只有从零开始部署时才需要新建：
 
 1. Cloudflare Dashboard → Storage & databases → KV，创建 namespace，例如 `BF6_HISTORY`。
 2. 复制 Namespace ID。
-3. 创建 Worker 后，进入 Worker → Settings → Bindings → Add binding → KV namespace。
-4. Variable name 必须填写 `BF6_HISTORY`，并选择刚创建的 namespace。
+3. 填进 `wrangler.toml` 的 `[[kv_namespaces]]`：`binding` 必须是 `BF6_HISTORY`，`id` 填刚复制的 ID（占位符 `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` 必须替换）。
 
 `worker.js` 固定使用绑定名 `BF6_HISTORY`。每条历史记录单独存放在 `records/ea/e/<密文>`，key 由统一加密方案确定性生成，不含明文 EA ID，也不再把所有记录塞进一个 `history.json`。
 
@@ -66,60 +59,97 @@
 - **记录里的 EA ID**：每条记录随机生成 16 字节盐和 12 字节 IV，加密后只保留 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不再有明文 `eaId` 或 `identifier`。
 - **KV key**：为了能用同一个 EA ID 定位同一条记录，盐和 IV 改为由 `HMAC-SHA256` 从 EA ID 确定性派生（SIV 思路），再走同一个 AES-256-GCM。所以 key 本身就是密文：同一 EA ID 永远得到同一个 key，不同 EA ID 得到不同 key。它比 HMAC 哈希多一层——持有主密钥时还能算回来，但密钥不在 KV 里。
 - 确定性加密必然暴露“同一个 EA ID ↔ 同一个 key”这一对应关系（定位记录本来就需要它），但不会泄露 EA ID 明文；记录之间的内容不会因此多暴露。
-- 加密代码是一个整体区块（`worker.js` 与 `index.html` 中标记为 `EA CRYPTO BEGIN` / `EA CRYPTO END` 的部分），两处**必须逐字一致**：页面解密 EA ID、删除时重算 key 都走同一套函数。
-- 主密钥随代码一起下发（本仓库中只留占位符），页面是公开的，因此这层加密只能避免 EA ID 明文出现在接口、KV key 和记录中，**不能防住会读源码的人**；持有密钥的人仍可对候选 EA ID 重算 key 或直接解密。需要真正的保密性时，应改为 Worker 端解密或由用户密码派生密钥。
-- 修改主密钥或派生参数后旧记录将无法解密、旧 key 也无法重算。部署顺序：**先更新 `index.html`（新页面同时能读 v1 旧记录），再更新 `worker.js`**，避免浏览器里缓存的旧页面读不了 v2 记录。
+- 加密代码是一个整体区块（`worker.js` 与 `public/index.html` 中标记为 `EA CRYPTO BEGIN` / `EA CRYPTO END` 的部分），两处**必须逐字一致**：页面解密 EA ID、删除时重算 key 都走同一套函数。
+- 主密钥硬编码在两个文件里，页面是公开的，因此这层加密只能避免 EA ID 明文出现在接口、KV key 和记录中，**不能防住会读源码的人**；持有密钥的人仍可对候选 EA ID 重算 key 或直接解密。需要真正的保密性时，应改为 Worker 端解密或由用户密码派生密钥。
+- 修改主密钥或派生参数后旧记录将无法解密、旧 key 也无法重算。页面与 Worker 现在一起部署，但仍建议先确认 `public/index.html` 能读旧记录再改 `worker.js`，避免浏览器里缓存的旧页面读不了 v2 记录。
 - 旧格式（v1：HMAC key + 另一套 HKDF info）在读取 `/api/history` 或下次保存时会自动迁移：先用 v1 参数解密出 EA ID，再用 v2 重新加密、写入新 key 并删除旧 key，`recordId` 保留不变。
 
-## 2. 部署 Worker
+## 2. 本地部署（推荐）
 
-1. Workers & Pages → Create → Worker，名称例如 `bf6-json-api`。
-2. Edit code，先把 `worker.js` 里的 `EA_CRYPTO_SECRET` 占位符换成你自己的主密钥（与 `index.html` 中的值逐字一致），再把全文粘贴进去，Deploy。
-3. 进入 Worker → Settings → Variables and Secrets → Add。
-4. 添加 **Secret**，变量名必须是 `ADMIN_PASSWORD`，值设置为你自己的管理密码。
-5. 保存后重新部署/应用变更。
-6. 确认 KV 绑定仍为 `BF6_HISTORY`。
-7. 如果之前部署过旧版 Worker，请重新粘贴本次 `worker.js` 并 Deploy；否则 `/api/formula` 会返回 `404`，页面会退回本机缓存或默认公式，管理员也无法保存新公式。
-8. 部署后建议调用一次 `POST /api/backup`（带 `X-Admin-Password`）初始化后台汇总 `backup.json`，之后每次保存/删除都会自动重建。
+一个 Worker 同时托管页面和接口，部署一次就同时更新前端与后端：
 
-管理密码只保存在 Worker Secret 中，不写入 `index.html`。页面解锁后密码只在当前页面内存中暂存；刷新页面或重新锁定后需要重新输入。数据编辑与公式保存共用 02 区的解锁密码，删除历史是另一个独立的解锁入口。
+- `public/index.html` → Static Assets，访问 `/` 直接返回页面；
+- `worker.js` → `/api/*` 接口，读写 KV 里的历史记录和公式。
 
-## 3. 配置并部署 Pages
+### 1. 准备本地项目
 
-1. 打开 `index.html`，找到 `API_BASE`。设置为：
-
-   ```js
-   const API_BASE = 'https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev';
-   ```
-
-2. 如果使用这个 Worker，无需修改；如果部署自己的 Worker，请替换为你的 Worker 实际地址，且不要在末尾加 `/`。
-3. Cloudflare Pages → Create → Direct Upload / Drag and Drop。
-4. 只上传修改后的 `index.html` 或只包含它的文件夹，不要把 `worker.js` 一起上传 Pages。
-
-### 用脚本打包（可选）
-
-不想每次部署前手改 `API_BASE` 时，用仓库里的 `build.ps1`（Windows PowerShell 5.1+ 即可，不需要装 Node）：
-
-```powershell
-# 只打包，沿用 index.html 里当前的地址
-.\build.ps1
-
-# 指定这次要用的 Worker 地址，生成 dist/index.html，并额外打一个 Pages 可直接上传的 zip
-.\build.ps1 -WorkerUrl https://your-worker.workers.dev -Zip
-
-# 也可以走环境变量
-$env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
+```text
+bf6-cloudflare-v2-global/
+├── worker.js          # Worker 核心代码
+├── wrangler.toml      # Cloudflare 部署配置（KV 绑定、Static Assets）
+├── package.json       # 依赖与脚本（wrangler）
+├── public/
+│   └── index.html     # 前端页面，随 Worker 一起部署
+├── LICENSE            # MIT 许可证
+└── .gitignore         # 忽略 node_modules、.wrangler、.dev.vars 等
 ```
 
-脚本做的事：
+`wrangler.toml` 里有两处必须改成你自己的值：
 
-- 校验地址是否合法、自动去掉末尾的 `/`；不是 `https` 时给出警告（页面在 HTTPS 下会被混合内容拦截）。
-- 检查 `index.html` 与 `worker.js` 的 `EA CRYPTO` 区块是否**逐字一致**，不一致直接报错，避免部署后互相解不开。
-- 用 UTF-8 无 BOM 写出 `dist/index.html`，只改 `API_BASE` 那一行，其他内容原样保留。
-- `-Zip` 生成的 `bf6-pages.zip` 只包含 `index.html`，可直接拖给 Pages；`worker.js` 仍然粘贴到 Worker 后台，不要放进 Pages。
-- `-Verify` 会额外请求一次 `${WorkerUrl}/api/history`，确认地址可达。
+- `name`：要和线上已有的 Worker 同名，否则会新建一个 Worker、访问地址随之变化；
+- `[[kv_namespaces]]` 的 `id`：填现有 `BF6_HISTORY` 的 namespace id。**不要新建 KV、也不要改 `binding` 名**，否则历史记录和公式都会读不到。
 
-`dist/` 和 `bf6-pages.zip` 已在 `.gitignore` 里，不会污染提交。如果每次部署 Worker 都会拿到新地址，建议给 Worker 绑定固定的自定义域，`API_BASE` 就能长期不变，连打包参数都不用传。
+### 2. 安装 Wrangler 并登录
+
+在项目根目录打开 PowerShell（需要 Node.js **22.19 或更高**）：
+
+```powershell
+npm install
+npx wrangler login
+```
+
+`npm install` 会按 `package.json` 装好 wrangler（等价于手动 `npm install -D wrangler`），`package-lock.json` 已随仓库提供；`wrangler login` 会打开浏览器，让你授权 Cloudflare 账号。
+
+### 3. 配置管理密码（只做一次）
+
+```powershell
+npx wrangler secret put ADMIN_PASSWORD
+```
+
+按提示输入密码。Secret 存在 Cloudflare 上，不写进代码或仓库，重新部署也不会被删除。**只放 Secret**：不要写进 `worker.js` / `public/index.html`，也不要提交到 Git；本地调试用 `.dev.vars`（已在 `.gitignore` 里）。
+
+### 4. 部署
+
+```powershell
+npm run check     # 可选：wrangler deploy --dry-run，只编译不上传
+npm run deploy    # 等价于 npx wrangler deploy
+```
+
+Wrangler 会读取 `wrangler.toml`，把 `worker.js` 和 `public/` 一起上传。部署后确认：
+
+- `/` 能打开页面；
+- `/api/history` 返回 JSON；
+- 页面上保存一条记录，刷新后还在（说明 KV 绑定正确）。
+
+注意：部署以 `wrangler.toml` 为配置来源，Dashboard 上临时加的变量/绑定不会被保留（Secret 会保留）；想启用限流绑定就在 `wrangler.toml` 里取消 `[[ratelimits]]` 的注释，别只在 Dashboard 配。
+
+### 5. 后续更新
+
+改完 `worker.js` 或 `public/index.html` 后，重新执行：
+
+```powershell
+npx wrangler deploy
+```
+
+### 部署后必做
+
+- 调用一次 `POST /api/backup`（带 `X-Admin-Password`）初始化后台汇总 `backup.json`，之后每次保存/删除都会自动重建。
+- 从旧架构（Pages 页面 + 另一个 Worker 接口）迁移时：确认新 Worker 绑定的是**同一个 KV**；验证新版可用后再删旧 Pages 项目和旧 Worker。访问域名以新 Worker 为准。
+
+### 可选：GitHub 自动部署
+
+Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓库；Build command 留空，Deploy command 填 `npx wrangler deploy`。之后每次 push 自动发布页面和接口。
+
+管理密码只保存在 Worker Secret 中，不写入 `public/index.html`。页面解锁后密码只在当前页面内存中暂存；刷新页面或重新锁定后需要重新输入。数据编辑与公式保存共用 02 区的解锁密码，删除历史是另一个独立的解锁入口。
+
+## 3. 同域访问
+
+- `API_BASE` 为空字符串，页面用相对路径请求：`fetch('/api/history')` 就是当前域名的接口，不存在跨域，也不用再配 CORS。
+- 静态文件命中时请求不会进入 Worker；只有 `/api/*` 和找不到的路径才会执行 `worker.js`（入口对非 `/api/` 路径仍会调用 `env.ASSETS.fetch` 兜底）。
+- Worker 里的 CORS 头保留着，只用于兼容旧的分域部署（Pages 页面 + Worker 接口）。
+- 需要分域部署（页面在 A 域名、接口在 B 域名）时，把 `public/index.html` 的 `API_BASE` 改成 Worker 地址（不要以 `/` 结尾），再单独部署页面；改完注意 `public/index.html` 与 `worker.js` 的 `EA CRYPTO` 区块仍要逐字一致。
+
+`node_modules/`、`.wrangler/` 和 `.dev.vars` 都在 `.gitignore` 里，不会污染提交。
 
 ## 4. 功能说明
 
@@ -174,10 +204,10 @@ $env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
 - `/api/history` 先分页 `list` 出 `records/` 下的 key，再按每批 100 个 key 批量读取，最后返回记录数组；批量读只算 1 次 KV 操作，因此不会随记录数线性增加读取次数。如果运行时或旧版本不支持数组批量读取，会自动回退为逐条读取。
 - 支持按 S 值降序/升序、保存时间最新/最早切换；排序在前端完成，`/api/history` 按 key 的字典序返回。
 - 列表默认只渲染 50 条，向下滚动到接近底部时自动追加下一批（每批 50 条），也可以点「加载更多」；表格下方显示「已显示 X / Y 条」。排序或搜索后回到第一页。
-- 搜索框在浏览器本地过滤群内名称、玩家名和数值 EA ID（不区分大小写，输入后 220ms 生效，回车立即执行）。数值 EA ID 需要先解密，第一次输入搜索词时会分块解密剩余记录（超过 200 条会显示进度提示），之后走缓存，不再重复解密；数值 EA ID 只参与匹配，不在表格中展示。
+- 搜索框在浏览器本地过滤群内名称、玩家名和数值 EA ID（不区分大小写，输入后 220ms 生效，回车立即执行）。数值 EA ID 需要先解密，第一次输入搜索词时会分块解密剩余记录（超过 200 条会显示进度提示），之后走缓存，不再重复解密；同一份解密结果也用于表格里的「EA ID」列。
 - 表头「全选」只选中当前搜索结果，不会选中被搜索过滤掉的记录；改变搜索词会清空已勾选的记录，避免误删看不见的行。
-- 表格列：最左侧多选框、群内名称、EA ID、S 值、平台、KPM、K/D、真人击杀、等级、保存时间。其中「EA ID」列展示的是玩家名称（`matchedName`），数值 EA ID 不在表格中展示（只用于搜索和删除时定位记录）；群内名称和 EA ID 列固定宽度，内容超宽时在单元格内左右滚动，不会撑开表格或挤占其他列。S 值列位于平台之前。
-- 页面拿到历史记录后，用同一套加密代码在浏览器本地解密 EA ID（兼容 v1 旧记录）；解密结果只用于搜索匹配和删除时重算 key，不再显示在表格里，解密失败时该记录无法按数值 EA ID 搜索、删除会走 `recordId` 兜底。
+- 表格列：最左侧多选框、群内名称、玩家名称、EA ID、S 值、平台、KPM、K/D、真人击杀、等级、保存时间。其中「玩家名称」展示 `matchedName`，「EA ID」列展示浏览器本地解密出的数值 EA ID（等宽字体，内容超宽时自动换行）；群内名称和玩家名称列固定宽度，内容超宽时在单元格内左右滚动，不会撑开表格或挤占其他列。S 值列位于 EA ID 之后、平台之前。
+- 页面拿到历史记录后，用同一套加密代码在浏览器本地解密 EA ID（兼容 v1 旧记录）；解密结果用于表格的「EA ID」列、搜索匹配和删除时重算 key，解密失败时该列留空、也无法按数值 EA ID 搜索，删除会走 `recordId` 兜底。
 - 历史记录中的 `kills` 字段统一按真人击杀解读；早期按总击杀（含 AI）保存的旧记录没有标记，与新记录不可直接比较，需要时请用新口径重新查询保存。
 - 旧记录中的 `name` 会映射为 `matchedName`，`identifier` 会转为 `eaId`。旧版 `history.json` 在首次访问时自动拆分并加密，然后删除旧数组。
 - 上一版留下的 per-key 记录（v1 的 `records/ea/h/<64 位十六进制>` 和更早的 `records/ea/<明文 EA ID>`），会在 `/api/history` 读取或下次保存时自动迁移到 `records/ea/e/<密文>`，因此第一次读取会多花一点时间；同一 EA ID 的新旧 key 同时存在时保留时间较新的一条。
@@ -342,11 +372,11 @@ $env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
 
 ## 7. 安全与限制
 
-- `POST /api/save` 没有鉴权。任何知道 Worker 地址的人都可以新增或覆盖记录；`ADMIN_PASSWORD` 用于 `/api/verify-password` 校验、页面编辑解锁、`/api/delete` 和写入 `/api/formula`，不是保存接口的访问控制。公开部署前建议给保存接口增加鉴权，或使用 Cloudflare Access / WAF / Rate Limiting 限制访问。
+- `POST /api/save` 没有鉴权。任何能访问站点的人都可以新增或覆盖记录；`ADMIN_PASSWORD` 用于 `/api/verify-password` 校验、页面编辑解锁、`/api/delete` 和写入 `/api/formula`，不是保存接口的访问控制。公开部署前建议给保存接口增加鉴权，或使用 Cloudflare Access / WAF / Rate Limiting 限制访问。
 - 默认限流是单 isolate 的内存计数（未配置 `RATE_LIMITER` 绑定时），只能缓解同一实例上的突发请求，不能替代 Cloudflare WAF / Rate Limiting，也不能阻止分布式来源的滥用。
-- EA ID 的加密密钥随 `index.html` 一起下发，因此加密只能避免明文出现在 KV key、KV 记录和 `/api/history` 响应里，不能阻止会读页面源码的人解密或对候选 EA ID 重算 key（本仓库中该密钥为占位符）。
+- EA ID 的加密密钥同时硬编码在公开的 `public/index.html` 中，因此加密只能避免明文出现在 KV key、KV 记录和 `/api/history` 响应里，不能阻止会读页面源码的人解密或对候选 EA ID 重算 key。
 - KV 的 key 是确定性 AES-GCM 密文，不含明文 EA ID；持有共享密钥的人仍可对候选 EA ID 重算 key 并比对，但这比直接暴露明文多一层保护。
-- 修改 `worker.js` 或 `index.html` 中的 `EA_CRYPTO_SECRET`（或派生参数、版本号）会导致已有记录无法解密，旧 key 也无法重算，部署前请确认两处逐字一致。
+- 修改 `worker.js` 或 `public/index.html` 中的 `EA_CRYPTO_SECRET`（或派生参数、版本号）会导致已有记录无法解密，旧 key 也无法重算，部署前请确认两处逐字一致。
 - 旧版本留下的 `backups/` 可能包含明文 EA ID，建议清理；当前版本不再写备份。
 - `/api/history` 公开可读；接口 CORS 为 `*`。
 - KV 是最终一致性存储，多人几乎同时保存同一条记录时仍可能出现读-改-写覆盖竞争；当前方案适合低频记录，不是强事务数据库。
@@ -354,12 +384,14 @@ $env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
 - KV key 长度随 EA ID 长度变化（`(EA ID 字节数 + 16) × 2` 个十六进制字符），远小于 KV 的 512 字节 key 上限；玩家名称、群内名称仍没有长度限制。保存接口只校验 `s` 为非负数值，不会按全局公式重算；公式配置本身由 `/api/formula` 校验（四项齐全、权重 0–100、基准值大于 0）。
 - 全局公式对所有人可读，但写入需要 `ADMIN_PASSWORD`；普通访客只能使用管理员保存的公式，不能修改。
 - BF6 Tracker 可能调整 API 或限制来自 Cloudflare 的请求；请求上游发生异常时 Worker 返回 `502`，上游的非 2xx 状态会原样透传。
-- `index.html` 中的 `API_BASE` 是硬编码的（本仓库为占位符）；更换 Worker 地址后必须同步修改并重新部署 Pages。
+- `API_BASE` 是同域的相对路径（空字符串）；改成独立域名后要重新部署页面，并确认该域名在页面的 CSP/混合内容限制之内。
 
 ## 8. 常见问题
 
 | 现象 | 排查方向 |
 | --- | --- |
+| `npm install` 提示 Node 版本过低 | wrangler 4 要求 Node **22.19+**，升级 Node LTS 后重跑 `npm install`。 |
+| 部署报 `[assets]` 或 `assets` 未知字段 | 本地 wrangler 太旧；`npm i -D wrangler@latest` 后重新部署。 |
 | `503`，提示未配置 `ADMIN_PASSWORD` | 在 Worker 的 Variables and Secrets 中添加 Secret `ADMIN_PASSWORD`，保存后重新部署。 |
 | `/api/history` 或保存返回 `500` | 检查 KV 绑定名是否为 `BF6_HISTORY`，以及 namespace 是否可用。 |
 | `502`，提示 BF6 Tracker 请求失败 | 检查上游 API 是否可访问、路径或参数是否变化，以及 Cloudflare 是否被上游限制。 |
@@ -367,10 +399,15 @@ $env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
 | `400`，提示缺少 EA ID | 没有成功查询玩家，或请求体缺少 `eaId`；重新查询后再保存。 |
 | 删除时提示先解锁 | 删除需要管理密码；切换到「历史记录」Tab，在表格上方的密码框输入 `ADMIN_PASSWORD` 并点击「解锁删除」。 |
 | `401`，删除提示管理密码错误 | 页面内存中的管理密码错误或已失效；重新锁定后再解锁。 |
-| `/api/formula` 返回 `404` 或页面提示未同步 | 部署的是旧版 Worker；重新粘贴当前 `worker.js` 并 Deploy，然后刷新页面。 |
+| `/api/formula` 返回 `404` 或页面提示未同步 | 部署的是旧版 Worker；重新部署当前 `worker.js`，然后刷新页面。 |
+| 打开 `/` 返回 404，或页面打不开 | 确认 `wrangler.toml` 的 `[assets]` 指向 `./public`，且 `public/index.html` 确实存在并已随 Worker 部署；Dashboard 里手动贴代码不会上传静态资源。 |
+| 页面能打开但接口全部 `404` | 部署的 Worker 没有 Static Assets 入口分流，或请求路径不是 `/api/*`；重新部署当前 `worker.js`。 |
+| 改了 `public/index.html` 但页面没变化 | 浏览器缓存，或这次部署没包含 `public/`；强制刷新，并确认部署日志里有上传静态资源。 |
+| 页面与接口不同域，提示跨域/混合内容 | 页面里 `API_BASE` 被改成了别的地址；同域部署时应为空字符串。 |
 | 保存公式提示 `401` | 管理密码错误、已修改或页面已重新锁定；重新解锁后再保存。 |
 | 删除后刷新又出现 | KV 删除是最终一致性；页面已在本地移除，稍后刷新即可。 |
-| 表格里的「EA ID」列显示的是玩家名 | 该列展示玩家名称（`matchedName`），数值 EA ID 已不在表格展示；数值 EA ID 仍保存在记录中，可通过 `/api/history` 或 KV 查看。 |
+| 表格里的「EA ID」列是空的 | 浏览器本地解密失败：页面与记录的加密方案/主密钥不一致，或该记录本身没有数值 EA ID（`records/legacy/` 旧数据）。 |
+| 「玩家名称」和「EA ID」两列有什么区别 | 「玩家名称」是 Tracker 上的 `matchedName`，「EA ID」是浏览器本地解密出的数值 EA ID。 |
 | 按数值 EA ID 搜索不到记录 | 数值 EA ID 需要先在浏览器解密：记录损坏、页面与 Worker 的 `EA_CRYPTO` 区块不一致，或该记录本身没有数值 EA ID（`records/legacy/` 旧数据）时都无法匹配。 |
 | 空 KV 首次插入或同 EA ID 更新出现 `backups/` | 当前版本任何保存都不会写 backup；如果出现，说明部署的是旧版 Worker。旧版初始版本每次保存都会写 `backups/<时间戳>.json`，请重新部署当前 `worker.js` 并清理旧 key。 |
 | KV 里有记录但历史为空 | 确认 Worker 是当前版本；`/api/history` 只读取 `records/ea/` 和 `records/legacy/`，旧 `history.json` 和旧的 `records/ea/<EA ID>` key 会在首次访问时自动迁移。 |
@@ -396,4 +433,3 @@ $env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
 - 可以自由使用、修改、分发本项目代码（含商业用途），只需保留版权声明和许可证文本。
 - 页面数据来自 BF6 Tracker 公开接口，相关商标与数据权利归各自所有者，不在本许可证的授权范围内。
 - 软件按“现状”提供，不附带任何担保；具体条款以 [LICENSE](LICENSE) 为准。
-

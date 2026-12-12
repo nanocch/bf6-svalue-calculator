@@ -1,9 +1,16 @@
 
 /**
  * BF6 S 值计算器 Cloudflare Worker
+ *
+ * 一个 Worker 同时提供页面和接口：
+ *   /api/*    → 接口逻辑（下面各个 handler），读写 KV
+ *   其他路径  → Static Assets（wrangler.toml 的 [assets]，即 public/ 目录）
+ *
  * Bindings:
  *   KV namespace: BF6_HISTORY
+ *   Static assets: ASSETS（wrangler.toml 的 [assets]）
  *   Secret: ADMIN_PASSWORD
+ *   Optional: RATE_LIMITER（跨实例限流；未配置时退回单 isolate 内存计数）
  *
  * 历史记录按 EA ID 的确定性密文分键存储：records/ea/e/<密文>。
  * 记录内的 EA ID 与 KV key 使用同一套 HKDF + AES-256-GCM 方案，页面用同一套代码解密。
@@ -1505,9 +1512,40 @@ async function handleSave(request, env, ctx) {
 
 // ===== Worker 入口 =====
 
+// 非 /api/ 请求交给 Static Assets（wrangler.toml 里 [assets] 的目录，即 public/）。
+// 部署后静态文件通常先于 Worker 命中，这里负责兜底，也覆盖本地 `wrangler dev`。
+async function serveAsset(request, env) {
+  if (!env.ASSETS) {
+    return new Response(
+      "ASSETS 绑定未配置：请在 wrangler.toml 的 [assets] 中设置 directory 与 binding",
+      {
+        status: 500,
+        headers: { "Content-Type": "text/plain; charset=utf-8" }
+      }
+    );
+  }
+
+  try {
+    return await env.ASSETS.fetch(request);
+  } catch (error) {
+    return new Response(
+      `静态资源读取失败：${errorDetail(error)}`,
+      {
+        status: 500,
+        headers: { "Content-Type": "text/plain; charset=utf-8" }
+      }
+    );
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // 只有 /api/ 下的请求走接口逻辑，其余路径返回 public/ 里的静态文件。
+    if (!url.pathname.startsWith("/api/")) {
+      return serveAsset(request, env);
+    }
 
     if (request.method === "OPTIONS") {
       return new Response(null, {

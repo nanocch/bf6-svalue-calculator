@@ -1,0 +1,18 @@
+{
+  "name": "bf6-cloudflare-v2-global",
+  "version": "2.0.0",
+  "private": true,
+  "description": "BF6 玩家查询与 S 值计算器（Cloudflare Worker + Static Assets + KV）",
+  "scripts": {
+    "dev": "wrangler dev",
+    "check": "wrangler deploy --dry-run",
+    "deploy": "wrangler deploy",
+    "login": "wrangler login"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

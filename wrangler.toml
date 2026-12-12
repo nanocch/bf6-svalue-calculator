@@ -1,0 +1,75 @@
+# Cloudflare Worker 配置：BF6 S 值计算器（单 Worker + Static Assets + KV）
+#
+# 一个 Worker 同时提供页面和接口：
+#   public/index.html  → 静态资源，走 / 和任意非 /api/ 路径
+#   worker.js          → /api/* 接口，读写下面的 BF6_HISTORY KV
+# 部署后前端与接口同域，页面里的 API_BASE 是空字符串，不需要再配 Worker 地址。
+#
+# 首次部署：
+#   1. npx wrangler login
+#   2. 新建 KV（已有就跳过）：npx wrangler kv namespace create BF6_HISTORY
+#   3. 把 namespace id 填到下面的 [[kv_namespaces]]，替换掉占位符
+#   4. npx wrangler secret put ADMIN_PASSWORD            # 管理密码，只放 Secret，不写进本文件
+#   5. npx wrangler deploy
+#
+# 注意：name 要与已有 Worker 同名；改了名字会新建一个 Worker，访问域名随之变化。
+
+name = "bf6-s-calculator"
+main = "worker.js"
+
+
+# 兼容日期决定运行时行为。worker.js 只用 fetch / KV / WebCrypto 这些稳定 API，
+# 这里取一个较新的日期即可；若 wrangler 提示该日期比本地 workerd 新，升级 wrangler 或把日期改早。
+compatibility_date = "2026-09-01"
+
+# 上传 source map，线上报错时日志里能看到 worker.js 的行号。
+upload_source_maps = true
+
+# Workers Logs：排查 /api/* 的 500 时有用。
+[observability]
+enabled = true
+
+# worker.js 固定使用绑定名 BF6_HISTORY（KV namespace）。
+# id 必须换成你自己的 namespace id（Cloudflare Dashboard → Storage & databases → KV）。
+[[kv_namespaces]]
+binding = "BF6_HISTORY"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# 前端静态资源：public/index.html 随 Worker 一起部署，绑定名 ASSETS，
+# worker.js 入口用 env.ASSETS.fetch(request) 兜底返回。
+# 默认的 assets-first 行为就够用：命中静态文件时不进 Worker；/api/* 没有同名文件，
+# 所以会落到 worker.js。不需要 run_worker_first（开了会让所有请求先过 Worker，白多一次调用）。
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+
+# 自定义域（可选）：本仓库是公开模板，默认不绑定任何域名。
+# 用自己的域名时，把 pattern 换成实际域名并取消注释；custom_domain = true 会自动签发证书。
+# 不改这里也能直接用 Worker 的 *.workers.dev 地址访问。
+#
+# [[routes]]
+# pattern = "bf6-svalue.example.com"
+# custom_domain = true
+
+# ---------------------------------------------------------------------------
+# 可选：跨实例限流绑定 RATE_LIMITER
+#
+# 默认注释掉是故意的。Cloudflare 的限流 binding 只有一套 limit/period，
+# 而 worker.js 里每个接口的阈值不同（/api/history 60 次/分、/api/save 20 次/分、
+# /api/delete 10 次/分、/api/backup 5 次/分、/api/formula 120 次/分……）。
+# 一旦启用，所有接口都会统一套用这里的阈值：比代码里写的更松或更紧。
+# 不启用时，worker.js 会退回单 isolate 的内存计数（默认行为）。
+#
+# 想启用就去掉注释。limit 的统计范围是「每个 Cloudflare 位置 × 每个 key」，
+# 而 worker.js 用的 key 是「IP + 路径」，等于每个 IP 每个接口各自计数。
+# 需要 wrangler 4.36.0 及以上版本。
+#
+# [[ratelimits]]
+# name = "RATE_LIMITER"
+# namespace_id = "1001"
+#
+#   [ratelimits.simple]
+#   limit = 60
+#   period = 60
+# ---------------------------------------------------------------------------
