@@ -1,0 +1,1561 @@
+
+/**
+ * BF6 S 值计算器 Cloudflare Worker
+ * Bindings:
+ *   KV namespace: BF6_HISTORY
+ *   Secret: ADMIN_PASSWORD
+ *
+ * 历史记录按 EA ID 的确定性密文分键存储：records/ea/e/<密文>。
+ * 记录内的 EA ID 与 KV key 使用同一套 HKDF + AES-256-GCM 方案，页面用同一套代码解密。
+ * 无 EA ID 的旧记录迁移到 records/legacy/<recordId>。
+ */
+
+// ===== 配置 =====
+
+const TRACKER_ORIGIN = "https://api.battlefield6tracker.com";
+const RECORD_PREFIX = "records/";
+const EA_RECORD_PREFIX = `${RECORD_PREFIX}ea/`;
+const EA_LEGACY_HASHED_PREFIX = `${EA_RECORD_PREFIX}h/`;
+const LEGACY_RECORD_PREFIX = `${RECORD_PREFIX}legacy/`;
+const LEGACY_HISTORY_KEY = "history.json";
+// 后台汇总文件：只给后台/运维看，前端不读取，也不参与 /api/history。
+const BACKUP_KEY = "backup.json";
+const BACKUP_VERSION = 1;
+const KV_BULK_READ_LIMIT = 100;
+const MAX_SAVE_BODY_BYTES = 64 * 1024;
+const MAX_DELETE_BODY_BYTES = 32 * 1024;
+const MAX_DELETE_IDS = 500;
+const MAX_FORMULA_BODY_BYTES = 8 * 1024;
+
+// S 值公式存放在 config/ 前缀下，不会被 /api/history 当成记录读取。
+// 必须与 index.html 中的 DEFAULT_FORMULA 保持一致。
+const FORMULA_KEY = "config/s-formula";
+const FORMULA_KEYS = ["kpm", "kd", "kills", "level"];
+const DEFAULT_S_FORMULA = Object.freeze({
+  weights: Object.freeze({ kpm: 50, kd: 40, kills: 5, level: 5 }),
+  baselines: Object.freeze({ kpm: 1.1, kd: 1.7, kills: 15000, level: 400 })
+});
+
+// ===== 通用工具 =====
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Admin-Password",
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      ...corsHeaders(),
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders
+    }
+  });
+}
+
+function methodNotAllowed() {
+  return jsonResponse({ error: "Method Not Allowed" }, 405);
+}
+
+function notFound() {
+  return jsonResponse({ error: "Not Found" }, 404);
+}
+
+function isPlainObject(value) {
+  return Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value);
+}
+
+function errorDetail(error) {
+  return String(error?.message || error);
+}
+
+// ===== 限流 =====
+
+// 按 IP + 路径做固定窗口限流。
+// 优先使用 Cloudflare Rate Limiting 绑定（RATE_LIMITER，跨实例生效）；未配置时退回单 isolate 内存计数，
+// 只能挡住同一实例上的突发请求，不是严格防线。要真正防滥用请在 Cloudflare 侧再加 WAF Rate Limiting 规则。
+const RATE_LIMITS = {
+  "/api/history": { limit: 60, windowMs: 60 * 1000 },
+  "/api/save": { limit: 20, windowMs: 60 * 1000 },
+  "/api/delete": { limit: 10, windowMs: 60 * 1000 },
+  "/api/backup": { limit: 5, windowMs: 60 * 1000 },
+  "/api/verify-password": { limit: 10, windowMs: 60 * 1000 },
+  "/api/formula": { limit: 120, windowMs: 60 * 1000 },
+  "/api/v2/search": { limit: 60, windowMs: 60 * 1000 },
+  "/api/v2/profile": { limit: 60, windowMs: 60 * 1000 }
+};
+const RATE_LIMIT_MAX_BUCKETS = 10000;
+const rateBuckets = new Map();
+
+function rateLimitKey(request, path) {
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  return `${ip}:${path}`;
+}
+
+async function isRateLimited(request, env, path) {
+  const rule = RATE_LIMITS[path];
+
+  if (!rule) return false;
+
+  const key = rateLimitKey(request, path);
+
+  if (env.RATE_LIMITER) {
+    try {
+      const result = await env.RATE_LIMITER.limit({ key });
+      return !result.success;
+    } catch {
+      // 绑定不可用时退回内存限流。
+    }
+  }
+
+  const now = Date.now();
+  let bucket = rateBuckets.get(key);
+
+  if (!bucket || now >= bucket.resetAt) {
+    bucket = { count: 0, resetAt: now + rule.windowMs };
+    rateBuckets.set(key, bucket);
+  }
+
+  bucket.count += 1;
+
+  if (rateBuckets.size > RATE_LIMIT_MAX_BUCKETS) {
+    for (const [name, value] of rateBuckets) {
+      if (now >= value.resetAt) rateBuckets.delete(name);
+    }
+  }
+
+  return bucket.count > rule.limit;
+}
+
+async function readJsonBody(request, maxBytes) {
+  const contentLength = Number(
+    request.headers.get("Content-Length") || 0
+  );
+
+  if (contentLength > maxBytes) {
+    return {
+      error: jsonResponse({ error: "请求内容过大" }, 413)
+    };
+  }
+
+  let text;
+
+  try {
+    text = await request.text();
+  } catch {
+    return {
+      error: jsonResponse({
+        error: "请求内容不是有效 JSON"
+      }, 400)
+    };
+  }
+
+  if (new TextEncoder().encode(text).length > maxBytes) {
+    return {
+      error: jsonResponse({ error: "请求内容过大" }, 413)
+    };
+  }
+
+  try {
+    return { value: JSON.parse(text) };
+  } catch {
+    return {
+      error: jsonResponse({
+        error: "请求内容不是有效 JSON"
+      }, 400)
+    };
+  }
+}
+
+function adminGate(request, env) {
+  if (!env.ADMIN_PASSWORD) {
+    return jsonResponse({
+      error: "Worker 尚未配置 ADMIN_PASSWORD 密钥"
+    }, 503);
+  }
+
+  if (!validAdmin(request, env)) {
+    return jsonResponse({ error: "管理密码错误" }, 401);
+  }
+
+  return null;
+}
+
+// ===== 记录规范化 =====
+
+// 兼容旧记录的 name 字段，并把旧字段 identifier 迁移为 eaId。
+function sanitizeRecord(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    return null;
+  }
+
+  const {
+    identifier,
+    name: oldName,
+    ...safe
+  } = record;
+
+  const eaId = String(
+    record.eaId ?? identifier ?? ""
+  ).trim();
+
+  const sanitized = {
+    ...safe,
+    matchedName: String(
+      record.matchedName || oldName || ""
+    ).trim()
+  };
+
+  // 有 EA ID 时统一写入 eaId；没有则省略该字段。
+  if (eaId) {
+    sanitized.eaId = eaId;
+  } else {
+    delete sanitized.eaId;
+  }
+
+  return sanitized;
+}
+
+// ===== EA CRYPTO BEGIN（worker.js 与 index.html 必须逐字一致）=====
+// 统一加密方案 v2：同一主密钥、同一 HKDF-SHA256 派生、同一 AES-256-GCM。
+// 1) 记录里的 eaId 字段：每条记录随机盐 + 随机 IV；
+// 2) KV 记录 key：盐和 IV 由 HMAC 从 EA ID 确定性派生（SIV 思路），
+//    因此同一 EA ID 永远得到同一个 key，key 本身就是密文而不是哈希。
+// 主密钥只保留占位符，不要提交真实值（本仓库为公开模板）。
+// 部署前用自己的 64 位十六进制密钥替换；worker.js 与 index.html 的 EA CRYPTO 区块必须逐字一致。
+const EA_CRYPTO_SECRET =
+  "REPLACE_WITH_YOUR_OWN_64_HEX_MASTER_KEY";
+const EA_CRYPTO_VERSION = 2;
+const EA_CRYPTO_RECORD_PREFIX = "records/ea/e/";
+const EA_CRYPTO_INFO_ENC = "bf6-ea-id-v2";
+const EA_CRYPTO_INFO_MAC = "bf6-ea-mac-v2";
+const EA_CRYPTO_INFO_KEY = "bf6-ea-key-v2";
+const EA_CRYPTO_AAD = "bf6-ea-id-v2";
+const EA_CRYPTO_SALT_BYTES = 16;
+const EA_CRYPTO_IV_BYTES = 12;
+// v1 旧格式参数：只用于兼容读取和迁移旧记录。
+const EA_CRYPTO_V1_INFO_ENC = "bf6-ea-id-v1";
+const EA_CRYPTO_V1_KEY_INFO = "bf6-kv-key-v1:";
+
+const eaEncoder = new TextEncoder();
+const eaDecoder = new TextDecoder();
+
+function eaHexOf(bytes) {
+  let hex = "";
+
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+
+  return hex;
+}
+
+function eaBytesOf(hex) {
+  if (
+    typeof hex !== "string" ||
+    hex.length % 2 !== 0 ||
+    /[^0-9a-f]/i.test(hex)
+  ) {
+    throw new Error("无效的加密数据");
+  }
+
+  const bytes = new Uint8Array(hex.length / 2);
+
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+
+  return bytes;
+}
+
+let eaHkdfKeyPromise = null;
+
+function eaHkdfKey() {
+  if (!eaHkdfKeyPromise) {
+    eaHkdfKeyPromise = (async () => {
+      try {
+        return await crypto.subtle.importKey(
+          "raw",
+          eaEncoder.encode(EA_CRYPTO_SECRET),
+          "HKDF",
+          false,
+          ["deriveKey"]
+        );
+      } catch (error) {
+        eaHkdfKeyPromise = null;
+        throw error;
+      }
+    })();
+  }
+
+  return eaHkdfKeyPromise;
+}
+
+// 由主密钥 + 盐 + info 派生 AES-256-GCM key。
+async function eaCipherKey(salt, info) {
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt,
+      info: eaEncoder.encode(info)
+    },
+    await eaHkdfKey(),
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+let eaMacKeyPromise = null;
+
+// 同一个主密钥派生的 HMAC key，只用于确定性派生盐和 IV。
+function eaMacKey() {
+  if (!eaMacKeyPromise) {
+    eaMacKeyPromise = (async () => {
+      try {
+        return await crypto.subtle.deriveKey(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: eaEncoder.encode("bf6-ea-v2"),
+            info: eaEncoder.encode(EA_CRYPTO_INFO_MAC)
+          },
+          await eaHkdfKey(),
+          { name: "HMAC", hash: "SHA-256", length: 256 },
+          false,
+          ["sign"]
+        );
+      } catch (error) {
+        eaMacKeyPromise = null;
+        throw error;
+      }
+    })();
+  }
+
+  return eaMacKeyPromise;
+}
+
+async function eaSign(text) {
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    await eaMacKey(),
+    eaEncoder.encode(text)
+  );
+
+  return new Uint8Array(signature);
+}
+
+// 由 EA ID 确定性派生盐和 IV：同一 EA ID 每次得到完全相同的值。
+async function eaFixedSaltIv(eaId) {
+  const salt = await eaSign(`${EA_CRYPTO_INFO_KEY}:salt:${eaId}`);
+  const iv = await eaSign(`${EA_CRYPTO_INFO_KEY}:iv:${eaId}`);
+
+  return {
+    salt: salt.slice(0, EA_CRYPTO_SALT_BYTES),
+    iv: iv.slice(0, EA_CRYPTO_IV_BYTES)
+  };
+}
+
+function eaRandomSaltIv() {
+  return {
+    salt: crypto.getRandomValues(
+      new Uint8Array(EA_CRYPTO_SALT_BYTES)
+    ),
+    iv: crypto.getRandomValues(
+      new Uint8Array(EA_CRYPTO_IV_BYTES)
+    )
+  };
+}
+
+async function eaEncrypt(plain, salt, iv, info, aad) {
+  const algorithm = { name: "AES-GCM", iv };
+
+  if (aad) algorithm.additionalData = eaEncoder.encode(aad);
+
+  const cipher = await crypto.subtle.encrypt(
+    algorithm,
+    await eaCipherKey(salt, info),
+    eaEncoder.encode(plain)
+  );
+
+  return new Uint8Array(cipher);
+}
+
+async function eaDecrypt(cipher, salt, iv, info, aad) {
+  const algorithm = { name: "AES-GCM", iv };
+
+  if (aad) algorithm.additionalData = eaEncoder.encode(aad);
+
+  const plain = await crypto.subtle.decrypt(
+    algorithm,
+    await eaCipherKey(salt, info),
+    cipher
+  );
+
+  return eaDecoder.decode(plain);
+}
+
+// 加密 EA ID：随机盐/IV 用于记录字段，确定性盐/IV 用于 KV key。
+async function eaSeal(eaId, salt, iv) {
+  const plain = String(eaId || "").trim();
+
+  if (!plain) return null;
+
+  const cipher = await eaEncrypt(
+    plain,
+    salt,
+    iv,
+    EA_CRYPTO_INFO_ENC,
+    EA_CRYPTO_AAD
+  );
+
+  return {
+    eaIdCipher: eaHexOf(cipher),
+    eaIdSalt: eaHexOf(salt),
+    eaIdIv: eaHexOf(iv),
+    eaIdEncVersion: EA_CRYPTO_VERSION
+  };
+}
+
+// 解密记录里的 EA ID；v1 旧格式仍然可以读。
+async function eaOpen(record) {
+  if (
+    !record ||
+    !record.eaIdCipher ||
+    !record.eaIdSalt ||
+    !record.eaIdIv
+  ) {
+    return "";
+  }
+
+  const version = Number(record.eaIdEncVersion) || 1;
+
+  try {
+    return await eaDecrypt(
+      eaBytesOf(record.eaIdCipher),
+      eaBytesOf(record.eaIdSalt),
+      eaBytesOf(record.eaIdIv),
+      version >= 2
+        ? EA_CRYPTO_INFO_ENC
+        : EA_CRYPTO_V1_INFO_ENC,
+      version >= 2 ? EA_CRYPTO_AAD : ""
+    );
+  } catch {
+    return "";
+  }
+}
+
+// KV 记录 key：确定性加密后的 EA ID，同一 EA ID 永远得到同一个 key。
+async function eaRecordKey(eaId) {
+  const plain = String(eaId || "").trim();
+
+  if (!plain) return "";
+
+  const { salt, iv } = await eaFixedSaltIv(plain);
+  const sealed = await eaSeal(plain, salt, iv);
+
+  return sealed
+    ? `${EA_CRYPTO_RECORD_PREFIX}${sealed.eaIdCipher}`
+    : "";
+}
+
+// v1 旧 key（HMAC 哈希）：只用来兼容删除尚未迁移的旧记录。
+async function eaLegacyRecordKey(eaId) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    eaEncoder.encode(EA_CRYPTO_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    eaEncoder.encode(
+      `${EA_CRYPTO_V1_KEY_INFO}${String(eaId || "").trim()}`
+    )
+  );
+
+  return `records/ea/h/${eaHexOf(
+    new Uint8Array(signature)
+  )}`;
+}
+
+// 把记录里的明文 eaId 换成 v2 密文，并清掉旧字段。
+async function eaSealRecord(record, eaId) {
+  const next = { ...record };
+
+  delete next.eaId;
+  delete next.identifier;
+  delete next.eaIdCipher;
+  delete next.eaIdSalt;
+  delete next.eaIdIv;
+  delete next.eaIdEncVersion;
+
+  const { salt, iv } = eaRandomSaltIv();
+  const sealed = await eaSeal(eaId, salt, iv);
+
+  return sealed ? { ...next, ...sealed } : next;
+}
+// ===== EA CRYPTO END =====
+
+function isEncryptedRecordKey(name) {
+  if (
+    typeof name !== "string" ||
+    !name.startsWith(EA_CRYPTO_RECORD_PREFIX)
+  ) {
+    return false;
+  }
+
+  const suffix = name.slice(EA_CRYPTO_RECORD_PREFIX.length);
+
+  return (
+    /^[0-9a-f]+$/.test(suffix) &&
+    suffix.length % 2 === 0 &&
+    suffix.length >= 2 * (1 + EA_CRYPTO_SALT_BYTES)
+  );
+}
+
+function legacyRecordKey(recordId) {
+  return `${LEGACY_RECORD_PREFIX}${encodeURIComponent(recordId)}`;
+}
+
+// 迁移旧数组记录时选择 key：优先 EA ID 的加密 key，其次 recordId。
+async function storageKeyFor(record) {
+  const eaId = String(record.eaId || "").trim();
+
+  if (eaId) {
+    return eaRecordKey(eaId);
+  }
+
+  const recordId =
+    String(record.recordId || "").trim() ||
+    crypto.randomUUID();
+
+  record.recordId = recordId;
+  return legacyRecordKey(recordId);
+}
+
+// ===== KV 历史记录 =====
+
+// 分页列出某个前缀下的全部 key。
+async function listKeys(kv, prefix) {
+  const names = [];
+  let cursor;
+
+  do {
+    const options = { prefix };
+
+    if (cursor) options.cursor = cursor;
+
+    const page = await kv.list(options);
+    names.push(...page.keys.map(item => item.name));
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+
+  return names;
+}
+
+// 只列出真正属于历史记录的两个前缀，避免把其他 key 当成记录。
+async function listRecordNames(kv) {
+  const [eaNames, legacyNames] = await Promise.all([
+    listKeys(kv, EA_RECORD_PREFIX),
+    listKeys(kv, LEGACY_RECORD_PREFIX)
+  ]);
+
+  return [...eaNames, ...legacyNames];
+}
+
+// 批量读取；运行时不支持数组 get 时回退到逐条读取。
+async function getMany(kv, keys) {
+  if (!keys.length) return new Map();
+
+  try {
+    const values = await kv.get(keys);
+
+    if (values && typeof values.get === "function") {
+      return values;
+    }
+  } catch {
+    // 回退到逐条读取。
+  }
+
+  const values = new Map();
+
+  await Promise.all(
+    keys.map(async name => {
+      try {
+        values.set(name, await kv.get(name));
+      } catch {
+        values.set(name, null);
+      }
+    })
+  );
+
+  return values;
+}
+
+// 旧版把全部记录放在 history.json 数组中。
+// 首次访问时拆分到独立 key，并删除旧数组，避免单个 key 无限增长。
+const migrationCache = new WeakMap();
+
+function ensureLegacyMigrated(kv) {
+  let running = migrationCache.get(kv);
+
+  if (!running) {
+    running = migrateLegacyHistory(kv).catch(error => {
+      migrationCache.delete(kv);
+      throw error;
+    });
+    migrationCache.set(kv, running);
+  }
+
+  return running;
+}
+
+async function migrateLegacyHistory(kv) {
+  const raw = await kv.get(LEGACY_HISTORY_KEY);
+
+  if (!raw) return;
+
+  let data;
+
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    data = null;
+  }
+
+  const records = Array.isArray(data)
+    ? data.map(sanitizeRecord).filter(Boolean)
+    : [];
+
+  for (let i = 0; i < records.length; i += KV_BULK_READ_LIMIT) {
+    const chunk = records.slice(i, i + KV_BULK_READ_LIMIT);
+    const keys = await Promise.all(
+      chunk.map(storageKeyFor)
+    );
+    const existing = await getMany(kv, keys);
+
+    for (let j = 0; j < chunk.length; j += 1) {
+      // 不覆盖迁移期间已经写入的新记录。
+      if (existing.get(keys[j])) continue;
+
+      const stored = await eaSealRecord(
+        chunk[j],
+        chunk[j].eaId || ""
+      );
+
+      await kv.put(keys[j], JSON.stringify(stored));
+    }
+  }
+
+  await kv.delete(LEGACY_HISTORY_KEY);
+}
+
+function recordTime(record) {
+  const time = Date.parse(record?.timestamp || "");
+  return Number.isFinite(time) ? time : 0;
+}
+
+// 同一个 EA ID 出现新旧两个 key 时，保留时间更新的一条。
+function pickNewerRecord(current, existing) {
+  if (!existing) return current;
+
+  return recordTime(current) > recordTime(existing)
+    ? current
+    : existing;
+}
+
+// 迁移/双 key 期间可能读到同一条记录两次，按 recordId 去重。
+function dedupeRecords(records) {
+  const byRecordId = new Map();
+
+  for (const record of records) {
+    if (!record.recordId) {
+      byRecordId.set(
+        `${record.matchedName || ""}|${record.timestamp || ""}`,
+        record
+      );
+      continue;
+    }
+
+    const existing = byRecordId.get(record.recordId);
+
+    if (!existing || recordTime(record) > recordTime(existing)) {
+      byRecordId.set(record.recordId, record);
+    }
+  }
+
+  return [...byRecordId.values()];
+}
+
+// 读取全部历史记录：先列 key，再按 100 个一批批量读取。
+// v1 记录（HMAC key / 明文 key / 旧加密格式）在这里自动迁移到 v2：
+// 同一个 EA ID 的加密 key，记录里的 EA ID 也换成同一套方案的密文。
+async function listRecords(kv) {
+  await ensureLegacyMigrated(kv);
+
+  const names = await listRecordNames(kv);
+
+  const records = [];
+  const migratedTargets = new Map();
+
+  for (let i = 0; i < names.length; i += KV_BULK_READ_LIMIT) {
+    const chunk = names.slice(i, i + KV_BULK_READ_LIMIT);
+    const values = await getMany(kv, chunk);
+
+    for (const name of chunk) {
+      // 同批次里旧 key 已迁移到目标 key，直接使用迁移后的记录。
+      if (migratedTargets.has(name)) {
+        records.push(migratedTargets.get(name));
+        continue;
+      }
+
+      let record;
+
+      try {
+        record = sanitizeRecord(
+          JSON.parse(values.get(name))
+        );
+      } catch {
+        // 跳过无法解析的单条记录。
+        continue;
+      }
+
+      if (!record) continue;
+
+      // 已经是统一的 v2 格式：key 和记录都用同一套加密。
+      if (
+        Number(record.eaIdEncVersion) >=
+          EA_CRYPTO_VERSION &&
+        isEncryptedRecordKey(name)
+      ) {
+        if (record.eaId) {
+          // 极端情况：v2 key 下仍有明文，补一次加密。
+          record = await eaSealRecord(
+            record,
+            record.eaId
+          );
+          await kv.put(name, JSON.stringify(record));
+        }
+
+        records.push(record);
+        continue;
+      }
+
+      // 旧格式：先拿到 EA ID（明文或 v1 密文），再换成 v2。
+      const eaId =
+        record.eaId || (await eaOpen(record));
+
+      if (!eaId) {
+        // 没有 EA ID 的旧记录没有可迁移的目标 key，保持原样。
+        records.push(record);
+        continue;
+      }
+
+      const targetKey = await eaRecordKey(eaId);
+      const stored = await eaSealRecord(record, eaId);
+
+      if (targetKey === name) {
+        // key 巧合相同（理论上不会）时只重写记录内容。
+        await kv.put(name, JSON.stringify(stored));
+        records.push(stored);
+        continue;
+      }
+
+      let targetRecord = null;
+
+      try {
+        targetRecord = await kv.get(
+          targetKey,
+          "json"
+        );
+      } catch {
+        targetRecord = null;
+      }
+
+      // 新旧两条同时存在时保留时间较新的，避免迁移覆盖新数据。
+      const chosen = pickNewerRecord(
+        stored,
+        targetRecord
+      );
+
+      await kv.put(
+        targetKey,
+        JSON.stringify(chosen)
+      );
+      await kv.delete(name);
+
+      migratedTargets.set(targetKey, chosen);
+      records.push(chosen);
+    }
+  }
+
+  return dedupeRecords(records);
+}
+
+// 兜底：按 recordId 查找并删除（没有 eaId 时使用）。
+async function deleteRecordsByRecordId(kv, recordIds) {
+  const wanted = new Set(recordIds);
+  const deletedIds = new Set();
+  const names = await listRecordNames(kv);
+
+  for (let i = 0; i < names.length; i += KV_BULK_READ_LIMIT) {
+    const chunk = names.slice(i, i + KV_BULK_READ_LIMIT);
+    const values = await getMany(kv, chunk);
+
+    for (const name of chunk) {
+      let record;
+
+      try {
+        record = JSON.parse(values.get(name));
+      } catch {
+        continue;
+      }
+
+      if (
+        !record ||
+        typeof record !== "object" ||
+        Array.isArray(record)
+      ) {
+        continue;
+      }
+
+      const recordId = String(record.recordId || "");
+
+      if (!recordId || !wanted.has(recordId)) continue;
+
+      await kv.delete(name);
+      deletedIds.add(recordId);
+    }
+  }
+
+  return [...deletedIds];
+}
+
+function isDeletableRecordKey(key) {
+  if (
+    typeof key !== "string" ||
+    !key ||
+    key.length > 512 ||
+    key.includes("..") ||
+    key.includes("//")
+  ) {
+    return false;
+  }
+
+  // v2：records/ea/e/<密文>。
+  if (isEncryptedRecordKey(key)) return true;
+
+  // v1 的 HMAC key，迁移完成前仍然允许删除。
+  if (
+    key.startsWith(EA_LEGACY_HASHED_PREFIX) &&
+    /^[0-9a-f]{64}$/.test(
+      key.slice(EA_LEGACY_HASHED_PREFIX.length)
+    )
+  ) {
+    return true;
+  }
+
+  if (key.startsWith(LEGACY_RECORD_PREFIX)) {
+    return key.length > LEGACY_RECORD_PREFIX.length;
+  }
+
+  // 更早的明文 key：records/ea/<encodeURIComponent(eaId)>。
+  return (
+    key.startsWith(EA_RECORD_PREFIX) &&
+    key.length > EA_RECORD_PREFIX.length
+  );
+}
+
+// 有 key 时直接删除；key 不存在或没传时回退到按 recordId 查找。
+async function deleteRecords(kv, items) {
+  const deletedIds = new Set();
+  const fallbackIds = new Set();
+
+  for (const item of items) {
+    const recordId = String(item.recordId || "").trim();
+    const key = String(item.key || "").trim();
+
+    if (key && isDeletableRecordKey(key)) {
+      let exists = null;
+
+      try {
+        exists = await kv.get(key);
+      } catch {
+        exists = null;
+      }
+
+      if (exists != null) {
+        await kv.delete(key);
+        if (recordId) deletedIds.add(recordId);
+        continue;
+      }
+    }
+
+    if (recordId) fallbackIds.add(recordId);
+  }
+
+  if (fallbackIds.size) {
+    const found = await deleteRecordsByRecordId(
+      kv,
+      [...fallbackIds]
+    );
+
+    found.forEach(id => deletedIds.add(id));
+  }
+
+  return [...deletedIds];
+}
+
+// ===== 后台数据汇总（backup.json）=====
+// 只做后台汇总，页面不读取：每次保存或删除后重建，内容始终是当前全部记录。
+// 位置是根 key，不在 records/ 下，所以不会被 /api/history 当成记录返回。
+
+async function buildBackupSnapshot(kv) {
+  const names = await listRecordNames(kv);
+  const records = [];
+
+  for (let i = 0; i < names.length; i += KV_BULK_READ_LIMIT) {
+    const chunk = names.slice(i, i + KV_BULK_READ_LIMIT);
+    const values = await getMany(kv, chunk);
+
+    for (const name of chunk) {
+      let record;
+
+      try {
+        record = JSON.parse(values.get(name));
+      } catch {
+        // 汇总时跳过损坏的单条记录。
+        continue;
+      }
+
+      if (
+        !record ||
+        typeof record !== "object" ||
+        Array.isArray(record)
+      ) {
+        continue;
+      }
+
+      records.push({ ...record, key: name });
+    }
+  }
+
+  // 最新的排在前面，方便直接在 KV 控制台里看。
+  records.sort((a, b) => recordTime(b) - recordTime(a));
+
+  return {
+    version: BACKUP_VERSION,
+    updatedAt: new Date().toISOString(),
+    count: records.length,
+    records
+  };
+}
+
+async function refreshBackup(kv) {
+  const snapshot = await buildBackupSnapshot(kv);
+
+  await kv.put(BACKUP_KEY, JSON.stringify(snapshot));
+
+  return snapshot;
+}
+
+// 保存/删除后刷新汇总：有 ctx 时交给 waitUntil，不拖慢响应；
+// 本地测试或没有 ctx 的环境直接等待，保证数据落盘。
+async function queueBackupRefresh(env, ctx) {
+  const task = refreshBackup(env.BF6_HISTORY).catch(error => {
+    console.error(
+      "backup.json 刷新失败",
+      errorDetail(error)
+    );
+    return null;
+  });
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+    return null;
+  }
+
+  return task;
+}
+
+// ===== 管理员与 Tracker 代理 =====
+
+function validAdmin(request, env) {
+  const configured = env.ADMIN_PASSWORD;
+  const supplied =
+    request.headers.get("X-Admin-Password") || "";
+
+  return (
+    typeof configured === "string" &&
+    configured.length > 0 &&
+    supplied === configured
+  );
+}
+
+// BF6 Tracker API 代理。
+async function proxyTracker(url) {
+  if (
+    url.pathname !== "/api/v2/search" &&
+    url.pathname !== "/api/v2/profile"
+  ) {
+    return jsonResponse({ error: "Not Found" }, 404);
+  }
+
+  const target = new URL(
+    url.pathname.replace(/^\/api/, "") + url.search,
+    TRACKER_ORIGIN
+  );
+
+  try {
+    const upstream = await fetch(target.toString(), {
+      headers: {
+        "Accept": "application/json",
+        "User-Agent":
+          "Mozilla/5.0 (compatible; BF6-S-Calculator/2.0)"
+      }
+    });
+
+    return new Response(await upstream.text(), {
+      status: upstream.status,
+      headers: {
+        ...corsHeaders(),
+        "Content-Type":
+          upstream.headers.get("Content-Type") ||
+          "application/json; charset=utf-8",
+        "Cache-Control": "no-store"
+      }
+    });
+
+  } catch (error) {
+    return jsonResponse({
+      error: "BF6 Tracker 请求失败",
+      detail: errorDetail(error)
+    }, 502);
+  }
+}
+
+// ===== 路由处理 =====
+
+async function handleTracker(request, url) {
+  if (request.method !== "GET") {
+    return methodNotAllowed();
+  }
+
+  return proxyTracker(url);
+}
+
+async function handleHistory(request, env) {
+  if (request.method !== "GET") {
+    return methodNotAllowed();
+  }
+
+  return jsonResponse(
+    await listRecords(env.BF6_HISTORY)
+  );
+}
+
+async function handleVerifyPassword(request, env) {
+  if (request.method !== "POST") {
+    return methodNotAllowed();
+  }
+
+  const denied = adminGate(request, env);
+
+  if (denied) return denied;
+
+  return jsonResponse({ status: "ok" });
+}
+
+// ===== S 值公式（全局配置） =====
+
+function defaultFormulaPayload() {
+  return {
+    weights: { ...DEFAULT_S_FORMULA.weights },
+    baselines: { ...DEFAULT_S_FORMULA.baselines }
+  };
+}
+
+// 读取和写入共用同一套校验：四项齐全、权重 0–100、基准值 (0, 1e9]。
+function normalizeFormulaPayload(value) {
+  if (!isPlainObject(value)) return null;
+
+  const weights = value.weights;
+  const baselines = value.baselines;
+
+  if (!isPlainObject(weights) || !isPlainObject(baselines)) {
+    return null;
+  }
+
+  const formula = { weights: {}, baselines: {} };
+
+  for (const key of FORMULA_KEYS) {
+    const weight = Number(weights[key]);
+    const baseline = Number(baselines[key]);
+
+    if (
+      !Number.isFinite(weight) ||
+      weight < 0 ||
+      weight > 100 ||
+      !Number.isFinite(baseline) ||
+      baseline <= 0 ||
+      baseline > 1e9
+    ) {
+      return null;
+    }
+
+    formula.weights[key] = weight;
+    formula.baselines[key] = baseline;
+  }
+
+  return formula;
+}
+
+async function handleFormula(request, env) {
+  // 读取公开：所有访客都使用同一套公式。
+  if (request.method === "GET") {
+    let stored = null;
+
+    try {
+      stored = await env.BF6_HISTORY.get(FORMULA_KEY, "json");
+    } catch (error) {
+      // 让页面保留本机缓存，而不是把一次读取失败误判成“没有配置公式”。
+      return jsonResponse({
+        error: "公式读取失败",
+        detail: errorDetail(error)
+      }, 500);
+    }
+
+    const normalized = normalizeFormulaPayload(stored);
+    const formula = normalized || defaultFormulaPayload();
+
+    return jsonResponse({
+      formula,
+      updatedAt: normalized ? stored.updatedAt || null : null
+    });
+  }
+
+  if (request.method !== "POST") {
+    return methodNotAllowed();
+  }
+
+  // 只有管理员可以修改全局公式。
+  const denied = adminGate(request, env);
+
+  if (denied) return denied;
+
+  const parsed = await readJsonBody(
+    request,
+    MAX_FORMULA_BODY_BYTES
+  );
+
+  if (parsed.error) return parsed.error;
+
+  const formula = normalizeFormulaPayload(
+    parsed.value?.formula
+  );
+
+  if (!formula) {
+    return jsonResponse({
+      error:
+        "公式格式不正确：需要 kpm、kd、kills、level 四项，权重 0–100，基准值大于 0"
+    }, 400);
+  }
+
+  const stored = {
+    ...formula,
+    updatedAt: new Date().toISOString()
+  };
+
+  try {
+    await env.BF6_HISTORY.put(
+      FORMULA_KEY,
+      JSON.stringify(stored)
+    );
+  } catch (error) {
+    return jsonResponse({
+      error: "公式保存失败",
+      detail: errorDetail(error)
+    }, 500);
+  }
+
+  return jsonResponse({
+    status: "success",
+    formula,
+    updatedAt: stored.updatedAt
+  });
+}
+
+async function handleDelete(request, env, ctx) {
+  if (request.method !== "POST") {
+    return methodNotAllowed();
+  }
+
+  const denied = adminGate(request, env);
+
+  if (denied) return denied;
+
+  const parsed = await readJsonBody(
+    request,
+    MAX_DELETE_BODY_BYTES
+  );
+
+  if (parsed.error) return parsed.error;
+
+  const body = parsed.value;
+  const rawRecords = Array.isArray(body?.records)
+    ? body.records
+    : null;
+  const rawIds = Array.isArray(body?.recordIds)
+    ? body.recordIds
+    : null;
+
+  let items = [];
+
+  if (rawRecords) {
+    items = rawRecords
+      .map(item => ({
+        recordId:
+          typeof item?.recordId === "string"
+            ? item.recordId.trim()
+            : "",
+        key:
+          typeof item?.key === "string"
+            ? item.key.trim()
+            : ""
+      }))
+      .filter(item => item.recordId);
+  } else if (rawIds) {
+    items = rawIds
+      .filter(id => typeof id === "string" && id.trim())
+      .map(id => ({
+        recordId: id.trim(),
+        key: ""
+      }));
+  }
+
+  // 按 recordId 去重，保留可用的 key。
+  const itemById = new Map();
+
+  for (const item of items) {
+    const existing = itemById.get(item.recordId);
+
+    if (!existing) {
+      itemById.set(item.recordId, { ...item });
+    } else if (!existing.key && item.key) {
+      existing.key = item.key;
+    }
+  }
+
+  const deleteItems = [...itemById.values()];
+
+  if (!deleteItems.length) {
+    return jsonResponse({
+      error: "请选择要删除的记录"
+    }, 400);
+  }
+
+  if (deleteItems.length > MAX_DELETE_IDS) {
+    return jsonResponse({
+      error: `一次最多删除 ${MAX_DELETE_IDS} 条记录`
+    }, 400);
+  }
+
+  try {
+    const deletedIds = await deleteRecords(
+      env.BF6_HISTORY,
+      deleteItems
+    );
+
+    // 删除后重建后台汇总，失败不影响删除结果。
+    await queueBackupRefresh(env, ctx);
+
+    return jsonResponse({
+      status: "success",
+      deleted: deletedIds.length,
+      deletedIds
+    });
+  } catch (error) {
+    return jsonResponse({
+      error: "删除失败",
+      detail: errorDetail(error)
+    }, 500);
+  }
+}
+
+// 手动重建 backup.json：管理员触发，用于部署后初始化或外部改动数据后校准。
+async function handleBackup(request, env) {
+  if (request.method !== "POST") {
+    return methodNotAllowed();
+  }
+
+  const denied = adminGate(request, env);
+
+  if (denied) return denied;
+
+  try {
+    const snapshot = await refreshBackup(env.BF6_HISTORY);
+
+    return jsonResponse({
+      status: "success",
+      key: BACKUP_KEY,
+      count: snapshot.count,
+      updatedAt: snapshot.updatedAt
+    });
+  } catch (error) {
+    return jsonResponse({
+      error: "汇总写入失败",
+      detail: errorDetail(error)
+    }, 500);
+  }
+}
+
+async function handleSave(request, env, ctx) {
+  if (request.method !== "POST") {
+    return methodNotAllowed();
+  }
+
+  const parsed = await readJsonBody(
+    request,
+    MAX_SAVE_BODY_BYTES
+  );
+
+  if (parsed.error) return parsed.error;
+
+  const record = parsed.value;
+
+  if (!isPlainObject(record)) {
+    return jsonResponse({
+      error: "记录格式不正确"
+    }, 400);
+  }
+
+  // 兼容旧前端 name 字段。
+  // 新历史记录统一使用 matchedName。
+  const matchedName = String(
+    record.matchedName || record.name || ""
+  ).trim();
+
+  if (!matchedName) {
+    return jsonResponse({
+      error: "缺少玩家名称 matchedName，请重新查询玩家"
+    }, 400);
+  }
+
+  if (
+    typeof record.groupName !== "string" ||
+    !record.groupName.trim()
+  ) {
+    return jsonResponse({
+      error: "请填写完整的群内名称"
+    }, 400);
+  }
+
+  // 数值校验。
+  const requiredNumbers = [
+    "kpm",
+    "kd",
+    "kills",
+    "level",
+    "s"
+  ];
+
+  const missing = requiredNumbers.filter((key) =>
+    record[key] === null ||
+    record[key] === undefined ||
+    record[key] === "" ||
+    !Number.isFinite(Number(record[key])) ||
+    Number(record[key]) < 0
+  );
+
+  if (missing.length) {
+    return jsonResponse({
+      error:
+        `查询数据不完整，缺少有效数值：${missing.join("、")}`
+    }, 400);
+  }
+
+  // 历史记录以 EA ID 为 key，必须提供。
+  const eaId = String(
+    record.eaId || record.identifier || ""
+  ).trim();
+
+  if (!eaId) {
+    return jsonResponse({
+      error: "缺少 EA ID eaId，请重新查询玩家"
+    }, 400);
+  }
+
+  try {
+    // 旧版 history.json 数组首次访问时自动拆分迁移。
+    await ensureLegacyMigrated(env.BF6_HISTORY);
+
+    // key 使用 EA ID 的确定性密文，不再包含明文 EA ID。
+    const key = await eaRecordKey(eaId);
+
+    // 构造新记录，并把 EA ID 加密后写入。
+    // identifier 只用于兼容旧请求，不会保留。
+    const savedRecord = sanitizeRecord({
+      ...record,
+      matchedName,
+      eaId,
+      recordId:
+        record.recordId || crypto.randomUUID(),
+      timestamp: new Date().toISOString()
+    });
+
+    let existing = await env.BF6_HISTORY.get(
+      key,
+      "json"
+    );
+
+    // 兼容旧格式 key：明文 EA ID 的 key 和 v1 的 HMAC key。
+    const staleKeys = [];
+
+    for (const legacyKey of [
+      `${EA_RECORD_PREFIX}${encodeURIComponent(eaId)}`,
+      await eaLegacyRecordKey(eaId)
+    ]) {
+      if (!legacyKey || legacyKey === key) continue;
+
+      try {
+        const legacyRecord =
+          await env.BF6_HISTORY.get(
+            legacyKey,
+            "json"
+          );
+
+        if (legacyRecord) {
+          staleKeys.push(legacyKey);
+          if (!existing) existing = legacyRecord;
+        }
+      } catch {
+        // 旧 key 读取失败不影响本次保存。
+      }
+    }
+
+    if (existing) {
+      // 同一 EA ID 再次保存时更新原记录。
+      savedRecord.recordId =
+        existing.recordId || savedRecord.recordId;
+    }
+
+    const storedRecord = await eaSealRecord(
+      savedRecord,
+      eaId
+    );
+
+    // 写入记录。同 EA ID 更新时直接覆盖，不生成 backup。
+    await env.BF6_HISTORY.put(
+      key,
+      JSON.stringify(storedRecord)
+    );
+
+    // 迁移成功后删除旧格式 key。
+    for (const staleKey of staleKeys) {
+      try {
+        await env.BF6_HISTORY.delete(staleKey);
+      } catch {
+        // 删除失败会在下次读取历史时再次尝试迁移。
+      }
+    }
+
+    // 保存后重建后台汇总，失败不影响保存结果。
+    await queueBackupRefresh(env, ctx);
+
+    // 统计总数只用于响应展示，失败不影响保存结果。
+    let count = null;
+
+    try {
+      count = (
+        await listRecordNames(env.BF6_HISTORY)
+      ).length;
+    } catch {
+      count = null;
+    }
+
+    return jsonResponse({
+      status: "success",
+      count,
+      updated: Boolean(existing),
+      message: existing
+        ? "该 EA ID 的记录已更新"
+        : "记录保存成功",
+      // 返回加密后的记录，页面可先插入表格，避免 KV 最终一致性导致刚保存看不到。
+      record: storedRecord
+    });
+  } catch (error) {
+    return jsonResponse({
+      error: "云端保存失败",
+      detail: errorDetail(error)
+    }, 500);
+  }
+}
+
+// ===== Worker 入口 =====
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: corsHeaders()
+      });
+    }
+
+    if (await isRateLimited(request, env, url.pathname)) {
+      return jsonResponse(
+        { error: "请求过于频繁，请稍后再试" },
+        429,
+        { "Retry-After": "60" }
+      );
+    }
+
+    try {
+      switch (url.pathname) {
+        case "/api/v2/search":
+        case "/api/v2/profile":
+          return await handleTracker(request, url);
+
+        case "/api/history":
+          return await handleHistory(request, env);
+
+        case "/api/verify-password":
+          return await handleVerifyPassword(request, env);
+
+        case "/api/formula":
+          return await handleFormula(request, env);
+
+        case "/api/delete":
+          return await handleDelete(request, env, ctx);
+
+        case "/api/backup":
+          return await handleBackup(request, env);
+
+        case "/api/save":
+          return await handleSave(request, env, ctx);
+
+        default:
+          return notFound();
+      }
+    } catch (error) {
+      return jsonResponse({
+        error: "服务器内部错误",
+        detail: errorDetail(error)
+      }, 500);
+    }
+  }
+};

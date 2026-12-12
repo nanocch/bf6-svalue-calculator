@@ -1,0 +1,390 @@
+# BF6 玩家查询 & S 值计算器（Cloudflare 版本 v2）
+
+基于 Cloudflare Worker + KV + Pages 的 BF6 玩家数据查询与 S 值计算工具：`index.html` 是前端，`worker.js` 是后端，历史记录和 S 值公式都保存在 KV 中。页面分为「玩家查询与计算」和「历史记录」两个 Tab；数据编辑与公式配置共用同一个管理员解锁，删除历史是另一个独立的密码解锁。
+
+本版包含群内名称、管理密码编辑锁、全局 S 值公式、按 **EA ID 的确定性密文分键** 保存、必填数据校验，以及按 S 值和保存时间排序。每条历史记录单独存放在 `records/ea/e/<密文>`，不再是明文 EA ID key，也不再把所有记录塞进一个会无限增长的 `history.json`；记录中的 EA ID 与 KV key 使用**同一套** HKDF-SHA256 + AES-256-GCM 方案（v2），页面用同一套代码解密和重算 key，KV key、KV 记录和 `/api/history` 都不包含明文 EA ID。玩家名称统一为 `matchedName`。S 值公式保存在 `config/s-formula`，管理员保存后所有访客统一使用。
+
+## 文件用途
+
+| 文件 | 用途 |
+| --- | --- |
+| `index.html` | Cloudflare Pages 前端，只上传这个文件（或只包含它的文件夹）。 |
+| `worker.js` | Cloudflare Worker 后端，负责代理 BF6 Tracker 接口、密码校验、按 EA ID 的确定性密文分键读写历史记录，并在保存时用统一方案加密 EA ID。 |
+| `README.md` | 部署和使用说明。 |
+| `build.ps1` | 可选打包脚本：把 `index.html` 复制到 `dist/` 并替换 `API_BASE`，避免每次手改源文件。 |
+
+站点图标（favicon 与 apple-touch-icon）以 data URI 内嵌在 `index.html` 的 `<head>` 中：橙色圆角方块 + 深色 S，与页面的 `--accent` 主题色一致。不依赖额外图片文件，因此只上传 `index.html` 时浏览器标签页和 iOS 主屏图标同样生效。
+
+### 敏感信息与占位符
+
+仓库里不保存任何真实部署信息：Worker 地址和 EA ID 加密主密钥都只留占位符，部署前必须换成你自己的值，并且不要把真实值提交回仓库。
+
+| 位置 | 占位符 | 说明 |
+| --- | --- | --- |
+| `index.html` 的 `API_BASE` | `https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev` | 你的 Worker 实际地址；也可以不改源文件，用 `build.ps1 -WorkerUrl` 在打包时替换。 |
+| `worker.js` 与 `index.html` 的 `EA_CRYPTO_SECRET` | `REPLACE_WITH_YOUR_OWN_64_HEX_MASTER_KEY` | 64 位十六进制主密钥，生成示例：`openssl rand -hex 32`。两处必须改成同一个值且逐字一致，否则页面和 Worker 互相解不开，`build.ps1` 也会直接报错。 |
+
+主密钥一旦更换，KV 中已有记录的 EA ID 将无法解密，旧 key 也无法重算；改用新的主密钥相当于放弃旧数据，请先确认。
+
+### 代码结构
+
+项目保持单文件部署，文件内部按区块组织：
+
+- `worker.js`：配置 → 通用工具 → 限流 → 记录规范化 → EA 统一加密区块（`EA CRYPTO`）→ KV 历史记录（迁移/读取/删除）→ 后台汇总（`backup.json`）→ 管理员与 Tracker 代理 → 路由处理器（含全局公式读写、手动重建汇总）→ Worker 入口。
+- `index.html`：页面结构/样式 → 状态 → 视图 Tab 切换 → S 值公式（云端读取/管理员保存）→ 通用工具 → EA 统一加密区块（与 `worker.js` 逐字一致）→ 玩家查询 → 历史记录渲染（本地搜索 / 滚动分页）→ 管理员密码锁（数据编辑 / 删除历史各自独立）→ 保存 → 搜索 → 初始化。
+- `build.ps1`：可选打包脚本 → 校验 Worker 地址与 `EA CRYPTO` 区块 → 替换 `API_BASE` → 输出 `dist/index.html`（`-Zip` 时输出 `bf6-pages.zip`）。
+
+## 1. 创建 KV namespace
+
+1. Cloudflare Dashboard → Storage & databases → KV，创建 namespace，例如 `BF6_HISTORY`。
+2. 复制 Namespace ID。
+3. 创建 Worker 后，进入 Worker → Settings → Bindings → Add binding → KV namespace。
+4. Variable name 必须填写 `BF6_HISTORY`，并选择刚创建的 namespace。
+
+`worker.js` 固定使用绑定名 `BF6_HISTORY`。每条历史记录单独存放在 `records/ea/e/<密文>`，key 由统一加密方案确定性生成，不含明文 EA ID，也不再把所有记录塞进一个 `history.json`。
+
+### 数据存储结构
+
+| Key | 内容 |
+| --- | --- |
+| `records/ea/e/<密文>` | 单个玩家的完整记录；key 是统一加密方案对 EA ID 的确定性密文（十六进制），不含明文 EA ID。 |
+| `records/ea/h/<64 位十六进制>` | 上一版 v1 的 HMAC key；读取历史或保存时自动迁移到 `records/ea/e/` 并删除。 |
+| `records/ea/<明文 EA ID>` | 更早的明文 key；首次读取或保存时自动迁移到 `records/ea/e/` 并删除。 |
+| `records/legacy/<recordId>` | 没有 EA ID 的旧记录迁移后的存放位置。 |
+| `config/s-formula` | 全局 S 值公式（权重与基准值），由管理员保存，所有访客读取。 |
+| `backup.json` | 后台汇总快照：当前全部记录（带原始 `key`），每次保存/删除后重建；页面不读取。 |
+
+- 保存时只读取和写入 `records/ea/e/<密文>` 这一个 key，不再读写整个历史数组；如果发现同 EA ID 的旧 key（明文 key 或 v1 的 HMAC key），会在写入后删除它。
+- `/api/history` 通过 KV `list` 分页列出 `records/` 下的 key，再按每批 100 个 key 批量读取（批量读在 Worker 中只算 1 次操作）；旧格式记录（v1 HMAC key、更早的明文 key）会在这里自动迁移到 v2。`config/s-formula` 不在 `records/` 下，不会被当成历史记录。
+- 旧版 `history.json` 会在首次访问时自动拆分为上述独立 key，记录中的 EA ID 会先按统一方案加密再写入，然后删除旧数组。
+- 每次保存或删除成功后还会重建根目录的 `backup.json`（后台汇总，页面不读取），详见下文「后台数据汇总」。
+- 如果想完全重来：在 KV 中删除 `history.json`、`backup.json` 和 `records/` 下的所有 key 即可；`backups/` 不会被读取，可一并清理。要重置公式，删除 `config/s-formula` 或在页面上点「恢复默认公式」后保存。
+
+### EA ID 加密（统一方案 v2）
+
+- 只有一套算法：**HKDF-SHA256 派生 + AES-256-GCM**。主密钥 `EA_CRYPTO_SECRET`、版本号 `EA_CRYPTO_VERSION`（当前为 `2`）和派生参数全部集中在代码里的 `EA CRYPTO` 区块，记录和 KV key 共用。
+- **记录里的 EA ID**：每条记录随机生成 16 字节盐和 12 字节 IV，加密后只保留 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不再有明文 `eaId` 或 `identifier`。
+- **KV key**：为了能用同一个 EA ID 定位同一条记录，盐和 IV 改为由 `HMAC-SHA256` 从 EA ID 确定性派生（SIV 思路），再走同一个 AES-256-GCM。所以 key 本身就是密文：同一 EA ID 永远得到同一个 key，不同 EA ID 得到不同 key。它比 HMAC 哈希多一层——持有主密钥时还能算回来，但密钥不在 KV 里。
+- 确定性加密必然暴露“同一个 EA ID ↔ 同一个 key”这一对应关系（定位记录本来就需要它），但不会泄露 EA ID 明文；记录之间的内容不会因此多暴露。
+- 加密代码是一个整体区块（`worker.js` 与 `index.html` 中标记为 `EA CRYPTO BEGIN` / `EA CRYPTO END` 的部分），两处**必须逐字一致**：页面解密 EA ID、删除时重算 key 都走同一套函数。
+- 主密钥随代码一起下发（本仓库中只留占位符），页面是公开的，因此这层加密只能避免 EA ID 明文出现在接口、KV key 和记录中，**不能防住会读源码的人**；持有密钥的人仍可对候选 EA ID 重算 key 或直接解密。需要真正的保密性时，应改为 Worker 端解密或由用户密码派生密钥。
+- 修改主密钥或派生参数后旧记录将无法解密、旧 key 也无法重算。部署顺序：**先更新 `index.html`（新页面同时能读 v1 旧记录），再更新 `worker.js`**，避免浏览器里缓存的旧页面读不了 v2 记录。
+- 旧格式（v1：HMAC key + 另一套 HKDF info）在读取 `/api/history` 或下次保存时会自动迁移：先用 v1 参数解密出 EA ID，再用 v2 重新加密、写入新 key 并删除旧 key，`recordId` 保留不变。
+
+## 2. 部署 Worker
+
+1. Workers & Pages → Create → Worker，名称例如 `bf6-json-api`。
+2. Edit code，先把 `worker.js` 里的 `EA_CRYPTO_SECRET` 占位符换成你自己的主密钥（与 `index.html` 中的值逐字一致），再把全文粘贴进去，Deploy。
+3. 进入 Worker → Settings → Variables and Secrets → Add。
+4. 添加 **Secret**，变量名必须是 `ADMIN_PASSWORD`，值设置为你自己的管理密码。
+5. 保存后重新部署/应用变更。
+6. 确认 KV 绑定仍为 `BF6_HISTORY`。
+7. 如果之前部署过旧版 Worker，请重新粘贴本次 `worker.js` 并 Deploy；否则 `/api/formula` 会返回 `404`，页面会退回本机缓存或默认公式，管理员也无法保存新公式。
+8. 部署后建议调用一次 `POST /api/backup`（带 `X-Admin-Password`）初始化后台汇总 `backup.json`，之后每次保存/删除都会自动重建。
+
+管理密码只保存在 Worker Secret 中，不写入 `index.html`。页面解锁后密码只在当前页面内存中暂存；刷新页面或重新锁定后需要重新输入。数据编辑与公式保存共用 02 区的解锁密码，删除历史是另一个独立的解锁入口。
+
+## 3. 配置并部署 Pages
+
+1. 打开 `index.html`，找到 `API_BASE`。设置为：
+
+   ```js
+   const API_BASE = 'https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev';
+   ```
+
+2. 如果使用这个 Worker，无需修改；如果部署自己的 Worker，请替换为你的 Worker 实际地址，且不要在末尾加 `/`。
+3. Cloudflare Pages → Create → Direct Upload / Drag and Drop。
+4. 只上传修改后的 `index.html` 或只包含它的文件夹，不要把 `worker.js` 一起上传 Pages。
+
+### 用脚本打包（可选）
+
+不想每次部署前手改 `API_BASE` 时，用仓库里的 `build.ps1`（Windows PowerShell 5.1+ 即可，不需要装 Node）：
+
+```powershell
+# 只打包，沿用 index.html 里当前的地址
+.\build.ps1
+
+# 指定这次要用的 Worker 地址，生成 dist/index.html，并额外打一个 Pages 可直接上传的 zip
+.\build.ps1 -WorkerUrl https://your-worker.workers.dev -Zip
+
+# 也可以走环境变量
+$env:BF6_WORKER_URL = "https://your-worker.workers.dev"; .\build.ps1
+```
+
+脚本做的事：
+
+- 校验地址是否合法、自动去掉末尾的 `/`；不是 `https` 时给出警告（页面在 HTTPS 下会被混合内容拦截）。
+- 检查 `index.html` 与 `worker.js` 的 `EA CRYPTO` 区块是否**逐字一致**，不一致直接报错，避免部署后互相解不开。
+- 用 UTF-8 无 BOM 写出 `dist/index.html`，只改 `API_BASE` 那一行，其他内容原样保留。
+- `-Zip` 生成的 `bf6-pages.zip` 只包含 `index.html`，可直接拖给 Pages；`worker.js` 仍然粘贴到 Worker 后台，不要放进 Pages。
+- `-Verify` 会额外请求一次 `${WorkerUrl}/api/history`，确认地址可达。
+
+`dist/` 和 `bf6-pages.zip` 已在 `.gitignore` 里，不会污染提交。如果每次部署 Worker 都会拿到新地址，建议给 Worker 绑定固定的自定义域，`API_BASE` 就能长期不变，连打包参数都不用传。
+
+## 4. 功能说明
+
+### 页面结构（Tab）
+
+- 页面顶部有两个 Tab：「玩家查询与计算」包含 01 搜索、02 输入玩家数据、03 S 值结果；「历史记录」包含 04 历史记录表格和独立的删除密码框。
+- 切换 Tab 不会清空数据：查询结果、解锁状态、排序方式、勾选的记录都会保留。
+- 地址栏 hash 同步为 `#query` / `#history`，可以直接用 `https://.../#history` 打开历史记录 Tab；本地用 `file://` 打开时浏览器不允许改写 URL，会自动忽略同步，不影响切换。
+- 历史记录 Tab 会把版心放宽到 1240px，宽表格在桌面端基本不需要横向滚动；其他 Tab 保持 900px。
+- 历史记录表格支持按群内名称、玩家名、EA ID 搜索，并采用前端滚动分页（每批 50 条），详见下面「历史记录与旧数据兼容」。
+
+### 防抖与限流
+
+- 前端：「刷新历史」有 2 秒冷却，冷却期间按钮保持禁用，连点不会重复请求 `/api/history`；「查询并填入」0.8 秒、「保存当前记录」1.5 秒、「删除选中」1.5 秒内只接受一次触发；历史搜索框输入仍是 220ms 防抖。
+- Worker：按 IP + 路径做 60 秒固定窗口限流——`/api/history` 60 次、`/api/save` 20 次、`/api/delete` 10 次、`/api/backup` 5 次、`/api/verify-password` 10 次、`/api/formula` 120 次、`/api/v2/search` 与 `/api/v2/profile` 各 60 次。超出返回 `429`、`Retry-After: 60` 和 `{ "error": "请求过于频繁，请稍后再试" }`；`OPTIONS` 预检不受限。
+- 限流优先使用可选的 Cloudflare Rate Limiting 绑定 `RATE_LIMITER`（`env.RATE_LIMITER.limit({ key })`，跨实例生效）；没有配置时退回 Worker 单个 isolate 的内存计数，只能挡住同一实例上的突发请求，重启、换实例或分布式请求会绕过。要真正防滥用，请在 Cloudflare 侧再加 WAF Rate Limiting 规则。
+
+### 查询与 S 值
+
+- 通过 Worker 代理 BF6 Tracker 的搜索和资料接口；搜索命中多个玩家时，页面最多列出前 30 个候选项供选择。
+- KPM、K/D 优先读取 `skillScopes.warfare.skillComponents`，缺失时回退 `stats.all.overview`；击杀数取 `stats.warfare.overview.dividedKills.human`（缺失时回退 `stats.all.overview.dividedKills.human`），即**真人击杀**，不含 AI 击杀，与 KPM、K/D 的真人口径一致；等级取搜索结果中的 `rank`。
+- 缺少 KPM、K/D、真人击杀数或等级时，页面会提示查询数据不完整，并拒绝填入和保存。
+- S 值公式（默认值）：
+
+  ```text
+  S = 0.5 × KPM / 1.1 + 0.4 × KD / 1.7 + 0.05 × 真人击杀 / 15000 + 0.05 × Lv / 400
+  ```
+
+- 「03 / S 值结果」里的「自定义公式」可以调整四项权重百分比（默认 50% / 40% / 5% / 5%）和各项基准值（默认 1.1 / 1.7 / 15000 / 400）。调整会实时更新公式行、权重标签、各项贡献和 S 值；权重合计不是 100% 时页面会提示，S 值仍按实际权重直接相加（可点「归一化到 100%」校正）。
+- 公式自定义与 02 区的数据编辑共用同一个管理员解锁：未解锁时公式输入框、「保存公式」「归一化到 100%」和「恢复默认公式」都是禁用状态，只有通过 Worker 校验 `ADMIN_PASSWORD` 并点击「解锁编辑」后才能修改和保存。
+- 公式保存在 Worker KV 的 `config/s-formula`，读取公开；管理员点击「保存公式」后写入云端，所有访客刷新页面后统一使用。`localStorage`（键 `bf6-s-formula-v1`）只作为本机缓存，用于刷新时先显示上次公式；云端读取成功后会覆盖缓存，读取失败时才退回缓存或默认值。
+- 修改公式不会重算历史记录中已保存的 S 值；保存记录时，如果当时用的是自定义公式，记录会额外带上 `formula.weights` / `formula.baselines`，历史表格的 S 值悬停可查看保存时使用的权重。
+- KPM、K/D、击杀数、等级默认只读；通过 Worker Secret `ADMIN_PASSWORD` 验证后才可在页面上手动修改。锁定/解锁只影响 02 区域的四个输入框和 03 区域的公式自定义，不改变保存接口的权限，也与历史记录 Tab 的删除解锁互不影响。
+- 保存时前端将 S 值四舍五入到 4 位小数提交。
+
+### 保存与更新
+
+- 保存前必须在页面上填写群内名称，并且已经成功查询到玩家数据（此时一定有 EA ID）。
+- 前端会校验 `kpm`、`kd`、`kills`、`level` 四项输入（其中 `kills` 保存的是真人击杀数）；Worker 还会校验 `s`：字段必须存在，能转换为数字，且为非负值。
+- 保存时必须提供 `eaId`（或旧字段 `identifier`），Worker 用统一方案把 EA ID 确定性加密成 key：`records/ea/e/<密文十六进制>`。
+- 写入前会把记录中的 `eaId` 替换为 `eaIdCipher` / `eaIdSalt` / `eaIdIv` / `eaIdEncVersion`（版本 `2`），KV 记录中不保留明文 EA ID。
+- 如果 KV 里还有旧 key（`records/ea/<明文 EA ID>` 或 v1 的 `records/ea/h/<64 位十六进制>`），Worker 会读取它、保留原 `recordId`，写入新 key 后删除旧 key。
+- 同一 EA ID 再次保存时更新原记录，不重复追加；更新时保留原 `recordId`，但 `timestamp` 使用服务器当前时间，并使用新的盐值和 IV 重新加密。
+- 不再按“玩家名称 + 平台”去重：同一 EA ID 就是同一条记录；不同 EA ID 即使名称相同也会各存一条。
+- 请求中带有 `identifier` 时，Worker 会先把它转为 `eaId` 再加密写入，不会保留 `identifier` 字段；玩家名称统一保存为 `matchedName`，同时兼容旧字段 `name`。
+- Worker 会把 `s` 当作普通非负数值校验，不会重新计算公式；S 值由前端按当前公式（默认或自定义）计算并提交。使用自定义公式保存时，记录会带上 `formula` 字段（权重 `weights` 与基准值 `baselines`），Worker 原样保存，不参与校验。
+
+### 历史记录与旧数据兼容
+
+- 历史记录读取公开，无需密码。
+- `/api/history` 只读取 `records/ea/` 和 `records/legacy/` 两个前缀，`backups/` 下的 key、`config/s-formula` 以及 `records/` 下的杂项 key 都不会被当成历史记录；`records/ea/` 下的旧格式记录（v1 HMAC key、更早的明文 key）会在这里自动迁移到 `records/ea/e/` 并删除。
+- `/api/history` 先分页 `list` 出 `records/` 下的 key，再按每批 100 个 key 批量读取，最后返回记录数组；批量读只算 1 次 KV 操作，因此不会随记录数线性增加读取次数。如果运行时或旧版本不支持数组批量读取，会自动回退为逐条读取。
+- 支持按 S 值降序/升序、保存时间最新/最早切换；排序在前端完成，`/api/history` 按 key 的字典序返回。
+- 列表默认只渲染 50 条，向下滚动到接近底部时自动追加下一批（每批 50 条），也可以点「加载更多」；表格下方显示「已显示 X / Y 条」。排序或搜索后回到第一页。
+- 搜索框在浏览器本地过滤群内名称、玩家名和数值 EA ID（不区分大小写，输入后 220ms 生效，回车立即执行）。数值 EA ID 需要先解密，第一次输入搜索词时会分块解密剩余记录（超过 200 条会显示进度提示），之后走缓存，不再重复解密；数值 EA ID 只参与匹配，不在表格中展示。
+- 表头「全选」只选中当前搜索结果，不会选中被搜索过滤掉的记录；改变搜索词会清空已勾选的记录，避免误删看不见的行。
+- 表格列：最左侧多选框、群内名称、EA ID、S 值、平台、KPM、K/D、真人击杀、等级、保存时间。其中「EA ID」列展示的是玩家名称（`matchedName`），数值 EA ID 不在表格中展示（只用于搜索和删除时定位记录）；群内名称和 EA ID 列固定宽度，内容超宽时在单元格内左右滚动，不会撑开表格或挤占其他列。S 值列位于平台之前。
+- 页面拿到历史记录后，用同一套加密代码在浏览器本地解密 EA ID（兼容 v1 旧记录）；解密结果只用于搜索匹配和删除时重算 key，不再显示在表格里，解密失败时该记录无法按数值 EA ID 搜索、删除会走 `recordId` 兜底。
+- 历史记录中的 `kills` 字段统一按真人击杀解读；早期按总击杀（含 AI）保存的旧记录没有标记，与新记录不可直接比较，需要时请用新口径重新查询保存。
+- 旧记录中的 `name` 会映射为 `matchedName`，`identifier` 会转为 `eaId`。旧版 `history.json` 在首次访问时自动拆分并加密，然后删除旧数组。
+- 上一版留下的 per-key 记录（v1 的 `records/ea/h/<64 位十六进制>` 和更早的 `records/ea/<明文 EA ID>`），会在 `/api/history` 读取或下次保存时自动迁移到 `records/ea/e/<密文>`，因此第一次读取会多花一点时间；同一 EA ID 的新旧 key 同时存在时保留时间较新的一条。
+- 没有 EA ID 的旧记录会迁移到 `records/legacy/<recordId>`；这类记录不能用 EA ID 更新，重新查询保存会以 EA ID 新建一条记录，需要时请手动删除旧记录。
+
+### 删除记录
+
+- 历史表格每行左侧有多选框，表头复选框可以全选当前筛选结果；选中后点击“删除选中 (N)”。
+- 删除需要先在「历史记录」Tab 顶部的密码框输入 `ADMIN_PASSWORD` 并点击「解锁删除」；这个解锁与 02 区域的数据编辑解锁互相独立，未解锁时点击删除会提示先解锁。
+- 前端调用 `POST /api/delete`，请求头 `X-Admin-Password`，请求体 `{ "records": [{ "recordId": "...", "key": "records/ea/e/..." }] }`，一次最多 500 条；页面会按每批 100 条提交，避免选中几百条时超过服务端 32 KiB 的请求体上限。
+- 某一批删除失败时，已经成功的批次会从页面移除，剩余记录保持选中，可以直接重试。
+- 页面先用同一套加密代码解密出 EA ID，再用确定性加密算出 `records/ea/e/<密文>`（尚未迁移的 v1 记录改用旧的 HMAC key），把 key 传给 Worker；删除请求本身不携带明文 EA ID。
+- Worker 校验 key 前缀后直接 `kv.delete(key)`，不需要扫描整个历史；没有 EA ID 的记录由页面传 `records/legacy/<recordId>`，key 不存在或没传时回退到按 `recordId` 查找删除。
+- 删除成功返回 `{ "status": "success", "deleted": N, "deletedIds": [...] }`；密码错误返回 `401`，未配置 `ADMIN_PASSWORD` 返回 `503`。
+- KV 删除也是最终一致性；页面会先在本地移除已删除记录，避免刷新后短时间内重新出现。
+
+### 写入延迟（最终一致性）
+
+- Cloudflare KV 是最终一致性存储：写入通常在发起写入的 Cloudflare 位置立即可见，但其他位置最多可能需要约 **60 秒**（或更久）才能看到；对“不存在的 key”的负缓存也会造成同样的延迟。
+- 因此保存成功后立刻请求 `/api/history`，列表可能暂时不包含新记录；页面会先用 `/api/save` 返回的 `record` 插入表格，刷新历史时也会保留刚保存的这条，避免看起来像保存失败。
+- 全局公式同样存放在 KV：管理员保存后，其他 Cloudflare 边缘位置的访客可能需要刷新或等待最多约 60 秒才能读到新公式。
+- 如果多端同时操作，或要求保存后立刻强一致地读到最新列表，KV 不适合；需要改用 Cloudflare **D1** 或 **Durable Objects**。
+
+### 后台数据汇总（backup.json）
+
+- `backup.json` 是根 key 下的**只读汇总**，目的是"随时能在一个文件里看到当前全部数据"：页面不读取、不显示，也不参与 `/api/history`（它不在 `records/` 下，不会被当成记录）。
+- 每次 `POST /api/save`、`POST /api/delete` 成功后重建一次：列出 `records/ea/` 和 `records/legacy/` 的全部 key，批量读出后整体覆盖写入。Worker 有 `ctx.waitUntil` 时在响应返回后异步执行，不拖慢保存/删除。
+- 结构（`records` 按保存时间倒序，`key` 是记录在 KV 里的原始 key）：
+
+  ```json
+  {
+    "version": 1,
+    "updatedAt": "2026-12-12T02:30:00.000Z",
+    "count": 2,
+    "records": [
+      {
+        "key": "records/ea/e/f13c2335a6913acf40e02c73a5d71ca44d3b9f6441a6c625acdeecc657",
+        "recordId": "73025704-a5d5-422f-986c-a4cb869eb47e",
+        "matchedName": "油麦的小黄鸭",
+        "eaIdCipher": "122d57d77356f0c1f0502e93d90a15d8f673f624d368edb00566ce967d",
+        "eaIdSalt": "bad4208fc8e2e9dcc26d5fd11d759b97",
+        "eaIdIv": "b578b48dda87f7cddfe6462e",
+        "eaIdEncVersion": 2,
+        "s": 1.2547,
+        "timestamp": "2026-12-12T02:30:00.000Z"
+      }
+    ]
+  }
+  ```
+
+- 汇总里的 EA ID 仍是密文，不会因为多了这个文件而出现明文；损坏的单条记录会被跳过，不影响其他记录。
+- 需要手动校准（例如刚部署、迁移后还没触发保存/删除，或用控制台手改过数据）时，调用 `POST /api/backup` 并带上 `ADMIN_PASSWORD`，会立即重建并返回 `count` / `updatedAt`。
+- 成本：每次重建 = 1 次分页 `list` + 每 100 条 1 次批量读 + 1 次覆盖写。记录数很大时需要留意这个额外开销；如果规模继续增长，可以改成只由管理员手动触发。
+- 它是"汇总"而不是"版本备份"：只保留最新一份，不存历史版本，也绕不开 KV 的最终一致性。
+
+### 备份
+
+- 当前版本**不写 `backups/` 版本备份**：同 EA ID 更新时直接覆盖 `records/ea/e/<密文>`；整体数据由上面的 `backup.json` 汇总。
+- 旧版本留下的 `backups/` 不会被 `/api/history` 读取，可手动清理；旧备份可能包含明文 EA ID。
+- 如果需要真正的可回滚备份，请使用 Cloudflare KV 的导出功能，或自行定期导出 `records/`。
+
+## 5. 接口
+
+| 方法 | 路径 | 说明 | 鉴权 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v2/search?name=...&limit=100` | 代理 BF6 Tracker 玩家搜索。 | 无 |
+| `GET` | `/api/v2/profile?identifier=...` | 代理 BF6 Tracker 玩家资料。 | 无 |
+| `GET` | `/api/history` | 返回历史记录数组（EA ID 为密文）。 | 无 |
+| `GET` | `/api/formula` | 返回全局 S 值公式；未保存过时返回默认公式。 | 无 |
+| `POST` | `/api/formula` | 保存全局 S 值公式。 | 管理密码 |
+| `POST` | `/api/verify-password` | 校验管理密码，请求头 `X-Admin-Password`。 | 管理密码 |
+| `POST` | `/api/delete` | 多选删除历史记录。 | 管理密码 |
+| `POST` | `/api/backup` | 立即重建后台汇总 `backup.json`。 | 管理密码 |
+| `POST` | `/api/save` | 新增或更新一条历史记录（以 `eaId` 为 key）。 | 无 |
+| `OPTIONS` | 任意 | CORS 预检，返回 `204`。 | 无 |
+
+- 允许跨域来源为 `*`，允许的请求头为 `Content-Type` 和 `X-Admin-Password`。
+- 除 `OPTIONS` 外，接口只接受表中列出的方法，其他方法返回 `405`；未知路径返回 `404`。
+- 所有接口（`OPTIONS` 除外）都受「防抖与限流」一节的每 IP 限流约束，超限返回 `429` 和 `Retry-After: 60`。
+- `/api/verify-password`：密码正确返回 `{ "status": "ok" }`；密码错误返回 `401`；未配置 `ADMIN_PASSWORD` 时返回 `503`。
+- `/api/formula`：`GET` 返回 `{ "formula": { "weights": {...}, "baselines": {...} }, "updatedAt": "..." }`，KV 中没有配置时返回默认公式；`POST` 需要请求头 `X-Admin-Password`，请求体 `{ "formula": { "weights": { "kpm": 50, "kd": 40, "kills": 5, "level": 5 }, "baselines": { "kpm": 1.1, "kd": 1.7, "kills": 15000, "level": 400 } } }`，权重必须在 0–100 之间、基准值必须大于 0。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，公式格式不正确 `400`，请求体上限 8 KiB。
+- `/api/save` 请求体上限为 64 KiB，超过返回 `413`；JSON 无效或字段校验失败返回 `400`；KV 写入失败返回 `500`。
+- `/api/delete` 请求体 `{ "records": [{ "recordId": "...", "key": "records/ea/e/..." }] }`（也兼容旧的 `{ "recordIds": [...] }`），请求头 `X-Admin-Password`；成功返回 `{ "status": "success", "deleted": 2, "deletedIds": ["..."] }`。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，没有选择记录 `400`，超过 500 条 `400`，请求体超过 32 KiB `413`。
+- `/api/backup`：`POST`，请求头 `X-Admin-Password`，无请求体。立即重建 `backup.json`，成功返回 `{ "status": "success", "key": "backup.json", "count": 12, "updatedAt": "..." }`；密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，写入失败 `500`，`GET` 等其他方法返回 `405`。
+- `/api/history` 返回的每条记录包含 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不包含明文 `eaId`；页面负责解密。
+- `POST /api/save` 请求体中的 `eaId` 会通过 HTTPS 传给 Worker，Worker 收到后立即加密再写入 KV。
+
+`POST /api/save` 请求体示例：
+
+```json
+{
+  "matchedName": "PlayerName",
+  "eaId": "ea-or-steam-identifier",
+  "platform": "pc",
+  "rank": 42,
+  "groupName": "群内名称",
+  "kpm": 1.23,
+  "kd": 2.34,
+  "kills": 318,
+  "level": 42,
+  "s": 0.5678
+}
+```
+
+- `matchedName` 和旧字段 `name` 至少提供一个，Worker 优先使用 `matchedName`。
+- `eaId` 必填（兼容旧字段 `identifier`），用于生成历史记录 key；缺少时返回 `400`。
+- `recordId` 和 `timestamp` 可以省略：如果省略，新记录会自动生成 `recordId` 并使用服务器时间；更新记录会保留原 `recordId` 并刷新 `timestamp`。
+
+成功响应：
+
+```json
+{
+  "status": "success",
+  "count": 12,
+  "updated": true,
+  "message": "该 EA ID 的记录已更新",
+  "record": {
+    "recordId": "8f4c2a6e-...",
+    "matchedName": "PlayerName",
+    "eaIdCipher": "0f1e2d...",
+    "eaIdSalt": "a1b2c3...",
+    "eaIdIv": "d4e5f6...",
+    "eaIdEncVersion": 2,
+    "s": 0.5678,
+    "timestamp": "2026-12-11T14:00:00.000Z"
+  }
+}
+```
+
+- `record` 是刚保存的加密记录。页面会先用它更新表格，避免 KV 最终一致性导致刚保存看不到；随后再用 `/api/history` 校准。
+- 新增记录时 `updated` 为 `false`，`message` 为 `记录保存成功`；`count` 是当前 `records/` 下的记录总数。
+
+## 6. 历史记录字段
+
+每条历史记录单独存放在 `records/ea/e/<密文>`，记录内容如下（EA ID 已加密）：
+
+```json
+{
+  "recordId": "8f4c2a6e-...",
+  "matchedName": "PlayerName",
+  "eaIdCipher": "0f1e2d...",
+  "eaIdSalt": "a1b2c3...",
+  "eaIdIv": "d4e5f6...",
+  "eaIdEncVersion": 2,
+  "platform": "pc",
+  "rank": 42,
+  "groupName": "群内名称",
+  "kpm": 1.23,
+  "kd": 2.34,
+  "kills": 318,
+  "level": 42,
+  "s": 0.5678,
+  "timestamp": "2026-12-11T14:00:00.000Z"
+}
+```
+
+- `eaIdCipher` 是 AES-256-GCM 密文的十六进制表示；`eaIdSalt`（16 字节）和 `eaIdIv`（12 字节）同样是十六进制。
+- `eaIdEncVersion` 当前为 `2`，用于区分旧格式和以后升级加密方案。
+- 记录中不再保存明文 `eaId`；KV key `records/ea/e/<密文>` 由同一套方案确定性加密 EA ID 得到，不含明文，同一 EA ID 始终对应同一个 key，因此仍可用于定位和更新。
+- `kills` 保存的是**真人击杀数**（对应 Tracker 的 `overview.dividedKills.human`），不是含 AI 击杀的总击杀数；字段名为了兼容旧数据没有改动。
+- `kpm`、`kd` 同样是真人对手口径，由页面按接口原值四舍五入到两位小数后提交。
+
+## 7. 安全与限制
+
+- `POST /api/save` 没有鉴权。任何知道 Worker 地址的人都可以新增或覆盖记录；`ADMIN_PASSWORD` 用于 `/api/verify-password` 校验、页面编辑解锁、`/api/delete` 和写入 `/api/formula`，不是保存接口的访问控制。公开部署前建议给保存接口增加鉴权，或使用 Cloudflare Access / WAF / Rate Limiting 限制访问。
+- 默认限流是单 isolate 的内存计数（未配置 `RATE_LIMITER` 绑定时），只能缓解同一实例上的突发请求，不能替代 Cloudflare WAF / Rate Limiting，也不能阻止分布式来源的滥用。
+- EA ID 的加密密钥随 `index.html` 一起下发，因此加密只能避免明文出现在 KV key、KV 记录和 `/api/history` 响应里，不能阻止会读页面源码的人解密或对候选 EA ID 重算 key（本仓库中该密钥为占位符）。
+- KV 的 key 是确定性 AES-GCM 密文，不含明文 EA ID；持有共享密钥的人仍可对候选 EA ID 重算 key 并比对，但这比直接暴露明文多一层保护。
+- 修改 `worker.js` 或 `index.html` 中的 `EA_CRYPTO_SECRET`（或派生参数、版本号）会导致已有记录无法解密，旧 key 也无法重算，部署前请确认两处逐字一致。
+- 旧版本留下的 `backups/` 可能包含明文 EA ID，建议清理；当前版本不再写备份。
+- `/api/history` 公开可读；接口 CORS 为 `*`。
+- KV 是最终一致性存储，多人几乎同时保存同一条记录时仍可能出现读-改-写覆盖竞争；当前方案适合低频记录，不是强事务数据库。
+- 每次保存主要产生 1 次按加密 key 读取 + 1 次写入，最后用 1 次 `list` 统计总数；如果发现旧格式 key，会额外读取/删除旧 key。保存和删除成功后还会异步重建 `backup.json`，额外产生 1 次 `list` + 每 100 条 1 次批量读 + 1 次写。`/api/history` 需要 1 次分页 `list` + 每 100 条记录 1 次批量读取；批量读按 1 次操作计算。
+- KV key 长度随 EA ID 长度变化（`(EA ID 字节数 + 16) × 2` 个十六进制字符），远小于 KV 的 512 字节 key 上限；玩家名称、群内名称仍没有长度限制。保存接口只校验 `s` 为非负数值，不会按全局公式重算；公式配置本身由 `/api/formula` 校验（四项齐全、权重 0–100、基准值大于 0）。
+- 全局公式对所有人可读，但写入需要 `ADMIN_PASSWORD`；普通访客只能使用管理员保存的公式，不能修改。
+- BF6 Tracker 可能调整 API 或限制来自 Cloudflare 的请求；请求上游发生异常时 Worker 返回 `502`，上游的非 2xx 状态会原样透传。
+- `index.html` 中的 `API_BASE` 是硬编码的（本仓库为占位符）；更换 Worker 地址后必须同步修改并重新部署 Pages。
+
+## 8. 常见问题
+
+| 现象 | 排查方向 |
+| --- | --- |
+| `503`，提示未配置 `ADMIN_PASSWORD` | 在 Worker 的 Variables and Secrets 中添加 Secret `ADMIN_PASSWORD`，保存后重新部署。 |
+| `/api/history` 或保存返回 `500` | 检查 KV 绑定名是否为 `BF6_HISTORY`，以及 namespace 是否可用。 |
+| `502`，提示 BF6 Tracker 请求失败 | 检查上游 API 是否可访问、路径或参数是否变化，以及 Cloudflare 是否被上游限制。 |
+| `400`，提示查询数据不完整 | Tracker 返回的 KPM、K/D、真人击杀或等级缺失/无效，重新查询或换用其他玩家数据。 |
+| `400`，提示缺少 EA ID | 没有成功查询玩家，或请求体缺少 `eaId`；重新查询后再保存。 |
+| 删除时提示先解锁 | 删除需要管理密码；切换到「历史记录」Tab，在表格上方的密码框输入 `ADMIN_PASSWORD` 并点击「解锁删除」。 |
+| `401`，删除提示管理密码错误 | 页面内存中的管理密码错误或已失效；重新锁定后再解锁。 |
+| `/api/formula` 返回 `404` 或页面提示未同步 | 部署的是旧版 Worker；重新粘贴当前 `worker.js` 并 Deploy，然后刷新页面。 |
+| 保存公式提示 `401` | 管理密码错误、已修改或页面已重新锁定；重新解锁后再保存。 |
+| 删除后刷新又出现 | KV 删除是最终一致性；页面已在本地移除，稍后刷新即可。 |
+| 表格里的「EA ID」列显示的是玩家名 | 该列展示玩家名称（`matchedName`），数值 EA ID 已不在表格展示；数值 EA ID 仍保存在记录中，可通过 `/api/history` 或 KV 查看。 |
+| 按数值 EA ID 搜索不到记录 | 数值 EA ID 需要先在浏览器解密：记录损坏、页面与 Worker 的 `EA_CRYPTO` 区块不一致，或该记录本身没有数值 EA ID（`records/legacy/` 旧数据）时都无法匹配。 |
+| 空 KV 首次插入或同 EA ID 更新出现 `backups/` | 当前版本任何保存都不会写 backup；如果出现，说明部署的是旧版 Worker。旧版初始版本每次保存都会写 `backups/<时间戳>.json`，请重新部署当前 `worker.js` 并清理旧 key。 |
+| KV 里有记录但历史为空 | 确认 Worker 是当前版本；`/api/history` 只读取 `records/ea/` 和 `records/legacy/`，旧 `history.json` 和旧的 `records/ea/<EA ID>` key 会在首次访问时自动迁移。 |
+| KV 里没有 `backup.json` 或内容不更新 | 该文件只在保存/删除成功后重建；刚部署、只改过数据或迁移后还没触发写操作时，调用一次 `POST /api/backup`（带 `X-Admin-Password`）即可生成/校准。它是后台汇总，页面不显示它，也不影响历史列表。 |
+| KV 里同时有 `records/ea/e/<密文>`、`records/ea/h/<64 位十六进制>` 和旧的 `records/ea/<EA ID>` | 正常迁移中间状态；读取历史或下次保存会保留时间较新的一条并删除旧 key。 |
+| `413`，提示请求内容过大 | 保存请求体超过 64 KiB，检查是否提交了多余字段。 |
+| 保存成功但历史列表暂时没有新记录 | Cloudflare KV 是最终一致性存储，其他位置最多约 60 秒后才看到；页面已用保存响应先显示这条记录。需要强一致请改用 D1 或 Durable Objects。 |
+| 保存成功但页面列表未更新 | 同上；点击“刷新历史”可重新拉取，若仍未出现请等 KV 传播完成或检查是否被旧记录覆盖。 |
+
+## 9. 免责声明
+
+- 本项目为个人非官方工具，与 Electronic Arts、DICE 及 BF6 Tracker 均无关联，也未获得其授权或认可；相关商标与内容归各自所有者。
+- 玩家数据来自 BF6 Tracker 公开接口，可能存在延迟、缺失或不准确；S 值按本页自定义公式计算，仅供群内娱乐参考，不代表官方评价，也不构成任何排名或资格认定，请以游戏内和 BF6 Tracker 官方页面为准。
+- 历史记录中的玩家 EA ID 已加密存储，KV 记录与 `/api/history` 响应中不含明文 EA ID；玩家名称、群内名称和各项数值仍为明文。加密密钥同时包含在公开的页面源码中，该措施只避免 EA ID 明文出现在存储和接口里，不构成保密承诺。KV key 使用确定性密文，同一 EA ID 始终对应同一个 key，这是更新记录所必需的。
+- 本项目按“现状”提供，不对可用性、准确性或适用性作任何担保；因使用或无法使用本项目造成的任何直接或间接损失，作者不承担责任。
+- 如权利人认为页面内容（包括玩家数据、名称或商标）侵犯其合法权益，请发送邮件至 `luckychenwut@gmail.com`，核实后会尽快删除或调整相关内容。
+- 本项目仅供交流学习使用，请勿将页面数据用于商业用途、对外排名或骚扰他人。
