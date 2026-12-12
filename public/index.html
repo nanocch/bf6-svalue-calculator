@@ -294,9 +294,10 @@ const HISTORY_PAGE_SIZE = 50;
 // 删除接口单次请求体上限 32KiB，每条只带 recordId（约 40 字节），100 条一批足够安全。
 const DELETE_BATCH_SIZE = 100;
 // 客户端限流：连点或脚本重复触发时，同一个动作在冷却期内只执行一次。
+// 保存 3 秒：避免连点把同一条记录连续写两次，顺带把并发覆盖的概率压到最低。
 const ACTION_COOLDOWN_MS = {
   refreshHistory: 3000,
-  save: 1500,
+  save: 3000,
   delete: 1500,
   search: 800
 };
@@ -739,6 +740,31 @@ function takeActionSlot(name) {
 
   actionCooldowns.set(name, now + cooldown);
   return true;
+}
+
+// 保存按钮锁到冷却结束：期间保持禁用并显示剩余秒数，避免连点把同一条记录写两次。
+const SAVE_BTN_TEXT = '💾 保存当前记录';
+let saveCooldownTimer = null;
+
+function startSaveCooldown(btn) {
+  clearTimeout(saveCooldownTimer);
+
+  const tick = () => {
+    const left = (actionCooldowns.get('save') || 0) - Date.now();
+
+    if (left <= 0) {
+      btn.disabled = false;
+      btn.textContent = SAVE_BTN_TEXT;
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = `冷却中 ${Math.ceil(left / 1000)}s`;
+
+    saveCooldownTimer = setTimeout(tick, 200);
+  };
+
+  tick();
 }
 
 // Worker 触发限流时统一提示，不用把 429 暴露给用户。
@@ -1402,7 +1428,9 @@ el('saveBtn').addEventListener('click', async () => {
         } : {}),
         timestamp: new Date().toISOString()
     };
-    el('saveBtn').disabled = true;
+    const saveBtn = el('saveBtn');
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中...';
     try {
         const res = await fetch(`${API_BASE}/api/save`, {
             method: 'POST',
@@ -1428,7 +1456,7 @@ el('saveBtn').addEventListener('click', async () => {
             'success'
         );
     } catch(e) { setStatus('保存失败：' + e.message, 'error'); }
-    finally { el('saveBtn').disabled = false; }
+    finally { startSaveCooldown(saveBtn); }
 });
 
 ids.forEach(id => el(id).addEventListener('input', calc));

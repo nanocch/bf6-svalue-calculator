@@ -586,9 +586,10 @@ async function storageKeyFor(record) {
 
 // ===== KV 历史记录 =====
 
-// 分页列出某个前缀下的全部 key。
-async function listKeys(kv, prefix) {
-  const names = [];
+// 分页列出某个前缀下的全部 key，同时带上 list 返回的 metadata。
+// 记录的 metadata 里存版本（保存时间戳），重建快照时用它判断哪些记录变过。
+async function listKeyEntries(kv, prefix) {
+  const entries = [];
   let cursor;
 
   do {
@@ -597,22 +598,34 @@ async function listKeys(kv, prefix) {
     if (cursor) options.cursor = cursor;
 
     const page = await kv.list(options);
-    names.push(...page.keys.map(item => item.name));
+    entries.push(
+      ...page.keys.map(item => ({
+        name: item.name,
+        metadata: item.metadata || null
+      }))
+    );
     cursor = page.list_complete ? null : page.cursor;
   } while (cursor);
 
-  return names;
+  return entries;
 }
 
-// 只列出真正属于历史记录的两个前缀，避免把其他 key 当成记录。
+// 只保留真正属于历史记录的两个前缀，避免把其他 key 当成记录。
 // 两个前缀都在 records/ 下，一次 list 前缀 records/ 即可拿到全部 key；
 // 比分别 list 两个前缀少一半 list 次数。
-async function listRecordNames(kv) {
-  const names = await listKeys(kv, RECORD_PREFIX);
+async function listRecordEntries(kv) {
+  const entries = await listKeyEntries(kv, RECORD_PREFIX);
 
-  return names.filter(name =>
-    name.startsWith(EA_RECORD_PREFIX) ||
-    name.startsWith(LEGACY_RECORD_PREFIX)
+  return entries.filter(entry =>
+    entry.name.startsWith(EA_RECORD_PREFIX) ||
+    entry.name.startsWith(LEGACY_RECORD_PREFIX)
+  );
+}
+
+// 只需要 key 名时用这个（删除回退路径）。
+async function listRecordNames(kv) {
+  return (await listRecordEntries(kv)).map(
+    entry => entry.name
   );
 }
 
@@ -696,7 +709,10 @@ async function migrateLegacyHistory(kv) {
         chunk[j].eaId || ""
       );
 
-      await kv.put(keys[j], JSON.stringify(stored));
+      // 迁移时一并写入版本 metadata，重建快照时不必再读这条记录。
+      await kv.put(keys[j], JSON.stringify(stored), {
+        metadata: { t: recordVersion(stored) }
+      });
     }
   }
 
@@ -706,6 +722,33 @@ async function migrateLegacyHistory(kv) {
 function recordTime(record) {
   const time = Date.parse(record?.timestamp || "");
   return Number.isFinite(time) ? time : 0;
+}
+
+// 记录版本 = 保存时间戳。写入时放进 KV metadata，list 时随 key 一起返回，
+// 重建快照就只需要重读「版本变了」的记录，不必每次读全表。
+function recordVersion(record) {
+  return String(record?.timestamp || "");
+}
+
+// 同一记录在同一毫秒内被重复保存时把时间戳顺延 1ms：
+// 版本一定变化，重建快照才会发现这次更新。
+function nextRecordTimestamp(previous) {
+  const now = Date.now();
+  const prev = Date.parse(previous || "");
+  const next =
+    Number.isFinite(prev) && prev >= now ? prev + 1 : now;
+
+  return new Date(next).toISOString();
+}
+
+// 快照里已有这条记录，且版本与 list 返回的 metadata 一致时可以直接复用。
+// metadata 缺失（旧记录）视为需要重读，读完顺手补写一次。
+function recordNeedsReload(known, entry) {
+  if (!entry || !entry.metadata || typeof entry.metadata.t !== "string") {
+    return true;
+  }
+
+  return entry.metadata.t !== recordVersion(known);
 }
 
 // 同一个 EA ID 出现新旧两个 key 时，保留时间更新的一条。
@@ -787,7 +830,9 @@ async function listRecords(kv) {
             record,
             record.eaId
           );
-          await kv.put(name, JSON.stringify(record));
+          await kv.put(name, JSON.stringify(record), {
+            metadata: { t: recordVersion(record) }
+          });
         }
 
         // 返回 key（密文形式的 KV key），页面删除时可直接按 key 删除，不用再 list 全表。
@@ -810,7 +855,9 @@ async function listRecords(kv) {
 
       if (targetKey === name) {
         // key 巧合相同（理论上不会）时只重写记录内容。
-        await kv.put(name, JSON.stringify(stored));
+        await kv.put(name, JSON.stringify(stored), {
+          metadata: { t: recordVersion(stored) }
+        });
         records.push({ ...stored, key: name });
         continue;
       }
@@ -834,7 +881,8 @@ async function listRecords(kv) {
 
       await kv.put(
         targetKey,
-        JSON.stringify(chosen)
+        JSON.stringify(chosen),
+        { metadata: { t: recordVersion(chosen) } }
       );
       await kv.delete(name);
 
@@ -1008,55 +1056,115 @@ async function readBackupSnapshot(kv) {
   return snapshot;
 }
 
-async function buildBackupSnapshot(kv) {
+async function buildBackupSnapshot(kv, options = {}) {
+  const full = options.full === true;
+
   // 旧版 history.json 数组先迁移成独立 key，否则快照会缺这些记录。
   await ensureLegacyMigrated(kv);
 
-  const names = await listRecordNames(kv);
+  // 上一次的快照作为复用基准：metadata 版本和快照里一致的记录不必重读。
+  // full=true 时忽略基准，强制全部重读，用于手工改过 KV 之后校准。
+  const previous = full ? null : await readBackupSnapshot(kv);
+  const knownByKey = new Map();
+
+  if (previous) {
+    for (const record of previous.records) {
+      if (record && typeof record.key === "string") {
+        knownByKey.set(record.key, record);
+      }
+    }
+  }
+
+  const entries = await listRecordEntries(kv);
+  const pending = [];
+
+  for (const entry of entries) {
+    const known = knownByKey.get(entry.name);
+
+    if (!known || recordNeedsReload(known, entry)) {
+      pending.push(entry);
+    }
+  }
+
+  // 只读新增/改动/缺 metadata 的记录；正常情况就是刚保存的那一条。
+  const loaded = new Map();
+
+  for (let i = 0; i < pending.length; i += KV_BULK_READ_LIMIT) {
+    const chunk = pending.slice(i, i + KV_BULK_READ_LIMIT);
+    const values = await getMany(
+      kv,
+      chunk.map(entry => entry.name)
+    );
+
+    for (const entry of chunk) {
+      const raw = values.get(entry.name);
+
+      if (raw != null) loaded.set(entry.name, raw);
+    }
+  }
+
   const records = [];
 
-  for (let i = 0; i < names.length; i += KV_BULK_READ_LIMIT) {
-    const chunk = names.slice(i, i + KV_BULK_READ_LIMIT);
-    const values = await getMany(kv, chunk);
+  for (const entry of entries) {
+    const name = entry.name;
+    const known = knownByKey.get(name);
+    const reusable = known && !recordNeedsReload(known, entry);
+    let record;
+    let raw = null;
+    let sealedValue = null;
 
-    for (const name of chunk) {
-      let record;
+    if (reusable) {
+      record = known;
+    } else {
+      raw = loaded.get(name);
+
+      // 读取和 list 之间被删掉的记录：直接跳过。
+      if (raw == null) continue;
 
       try {
-        record = sanitizeRecord(
-          JSON.parse(values.get(name))
-        );
+        record = sanitizeRecord(JSON.parse(raw));
       } catch {
         // 汇总时跳过损坏的单条记录。
         continue;
       }
 
       if (!record) continue;
-
-      // 旧记录里若还留着明文 EA ID：快照不返回明文，并顺手加密回写记录。
-      if (record.eaId) {
-        if (eaConfigured()) {
-          const sealed = await eaSealRecord(
-            record,
-            record.eaId
-          );
-
-          try {
-            await kv.put(name, JSON.stringify(sealed));
-          } catch {
-            // 回写失败不影响本次快照，下次重建还会尝试。
-          }
-
-          record = sanitizeRecord(sealed) || record;
-        } else {
-          // 没有主密钥时无法加密，至少不要把明文写进快照。
-          record = { ...record };
-          delete record.eaId;
-        }
-      }
-
-      records.push({ ...record, key: name });
     }
+
+    // 旧记录里若还留着明文 EA ID：快照不返回明文，并顺手加密回写记录。
+    if (record.eaId) {
+      if (eaConfigured()) {
+        const sealed = await eaSealRecord(
+          record,
+          record.eaId
+        );
+
+        sealedValue = JSON.stringify(sealed);
+        record = sanitizeRecord(sealed) || record;
+      } else {
+        // 没有主密钥时无法加密，至少不要把明文写进快照。
+        record = { ...record };
+        delete record.eaId;
+      }
+    }
+
+    // 补 metadata，之后重建就不必再读这条：
+    // 1) 旧记录没有 metadata（一次性回填）；2) 刚刚加密回写了值。
+    const needsMetadata =
+      raw != null &&
+      (!entry.metadata || typeof entry.metadata.t !== "string");
+
+    if (sealedValue || needsMetadata) {
+      try {
+        await kv.put(name, sealedValue || raw, {
+          metadata: { t: recordVersion(record) }
+        });
+      } catch {
+        // 回写失败不影响本次快照，下次重建还会再试。
+      }
+    }
+
+    records.push({ ...record, key: name });
   }
 
   // 最新的排在前面，和历史页的默认顺序一致。
@@ -1070,8 +1178,8 @@ async function buildBackupSnapshot(kv) {
   };
 }
 
-async function refreshBackup(kv) {
-  let snapshot = await buildBackupSnapshot(kv);
+async function refreshBackup(kv, options = {}) {
+  let snapshot = await buildBackupSnapshot(kv, options);
   let payload = JSON.stringify(snapshot);
 
   for (let attempt = 1; ; attempt += 1) {
@@ -1085,7 +1193,7 @@ async function refreshBackup(kv) {
 
       await sleep(BACKUP_RETRY_DELAY_MS);
 
-      snapshot = await buildBackupSnapshot(kv);
+      snapshot = await buildBackupSnapshot(kv, options);
       payload = JSON.stringify(snapshot);
     }
   }
@@ -1453,6 +1561,7 @@ async function handleDelete(request, env, ctx) {
 }
 
 // 手动重建 backup.json：管理员触发，用于部署后初始化或外部改动数据后校准。
+// 默认走增量（只读版本变了的记录）；带 ?full=1 时强制全量重读。
 async function handleBackup(request, env) {
   if (request.method !== "POST") {
     return methodNotAllowed();
@@ -1462,12 +1571,18 @@ async function handleBackup(request, env) {
 
   if (denied) return denied;
 
+  const full = new URL(request.url).searchParams.get("full") === "1";
+
   try {
-    const snapshot = await refreshBackup(env.BF6_HISTORY);
+    const snapshot = await refreshBackup(
+      env.BF6_HISTORY,
+      { full }
+    );
 
     return jsonResponse({
       status: "success",
       key: BACKUP_KEY,
+      full,
       count: snapshot.count,
       updatedAt: snapshot.updatedAt
     });
@@ -1562,17 +1677,6 @@ async function handleSave(request, env, ctx) {
     // key 使用 EA ID 的确定性密文，不再包含明文 EA ID。
     const key = await eaRecordKey(eaId);
 
-    // 构造新记录，并把 EA ID 加密后写入。
-    // identifier 只用于兼容旧请求，不会保留。
-    const savedRecord = sanitizeRecord({
-      ...record,
-      matchedName,
-      eaId,
-      recordId:
-        record.recordId || crypto.randomUUID(),
-      timestamp: new Date().toISOString()
-    });
-
     let existing = await env.BF6_HISTORY.get(
       key,
       "json"
@@ -1603,21 +1707,32 @@ async function handleSave(request, env, ctx) {
       }
     }
 
-    if (existing) {
-      // 同一 EA ID 再次保存时更新原记录。
-      savedRecord.recordId =
-        existing.recordId || savedRecord.recordId;
-    }
+    // 构造新记录，并把 EA ID 加密后写入。
+    // identifier 只用于兼容旧请求，不会保留。
+    // 时间戳同时是记录版本：同一毫秒内重复保存同一记录时顺延 1ms，
+    // 保证每次修改都会让 metadata 版本变化，重建快照才能发现更新。
+    const savedRecord = sanitizeRecord({
+      ...record,
+      matchedName,
+      eaId,
+      recordId:
+        record.recordId ||
+        existing?.recordId ||
+        crypto.randomUUID(),
+      timestamp: nextRecordTimestamp(existing?.timestamp)
+    });
 
     const storedRecord = await eaSealRecord(
       savedRecord,
       eaId
     );
 
-    // 写入记录。同 EA ID 更新时直接覆盖，不生成 backup。
+    // 写入记录。metadata 里的 t 是版本（保存时间戳）：
+    // 重建快照时 list 能直接看到它，只重读版本变了的记录。
     await env.BF6_HISTORY.put(
       key,
-      JSON.stringify(storedRecord)
+      JSON.stringify(storedRecord),
+      { metadata: { t: recordVersion(storedRecord) } }
     );
 
     // 迁移成功后删除旧格式 key。
