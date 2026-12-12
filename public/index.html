@@ -240,7 +240,7 @@ main.wide{max-width:1240px}
               <th class="col-group">群内名称</th><th class="col-ea">EA ID</th><th class="th-s">S 值</th><th>平台</th>
               <th>KPM</th><th>K/D</th><th>真人击杀</th><th>等级</th><th>保存时间</th>
           </tr></thead>
-          <tbody><tr><td colspan="10" style="text-align:center;color:var(--muted)">尚未加载历史记录，点击「查询历史」加载</td></tr></tbody>
+          <tbody><tr><td colspan="10" style="text-align:center;color:var(--muted)">尚未加载历史记录，切换到本页会自动加载</td></tr></tbody>
       </table>
     </div>
     <div class="history-more" id="historyMore" hidden>
@@ -275,8 +275,13 @@ let editPassword = '';
 let historyRecords = [];
 let selectedRecordIds = new Set();
 const deletedRecordIds = new Set();
-// 历史记录按需加载：打开页面和切换 Tab 都不请求，只有点击「查询历史」才拉取。
+// 历史记录不在打开页面时请求：首次切到历史 Tab 自动加载；
+// 加载成功后不再随 Tab 切换重复请求，只有点「刷新历史」才拉最新数据。
 let historyLoaded = false;
+let historyLoading = false;
+let historyLoadFailed = false;
+// 只自动加载一次：失败后要由用户点「查询历史」重试，避免每次切 Tab 都请求。
+let historyLoadAttempted = false;
 // 本页保存过的记录（服务端返回的版本）；KV 列表有延迟时用它补上刚保存的记录。
 const sessionSavedRecords = new Map();
 // 当前筛选 + 排序后的记录，以及已经渲染到表格里的条数（前端滚动分页）。
@@ -290,7 +295,7 @@ const HISTORY_PAGE_SIZE = 50;
 const DELETE_BATCH_SIZE = 100;
 // 客户端限流：连点或脚本重复触发时，同一个动作在冷却期内只执行一次。
 const ACTION_COOLDOWN_MS = {
-  refreshHistory: 2000,
+  refreshHistory: 3000,
   save: 1500,
   delete: 1500,
   search: 800
@@ -338,8 +343,12 @@ function applyTab(name, syncHash = true) {
   el('panelHistory').hidden = !showingHistory;
   document.querySelector('main').classList.toggle('wide', showingHistory);
 
-  // 打开历史 Tab 时补一次加载判断：首屏可能还没填满视口。
-  if (showingHistory) requestAnimationFrame(maybeAutoLoadMore);
+  if (showingHistory) {
+    // 首次进入历史 Tab 自动加载一次；之后只展示现有数据，等用户点「刷新历史」。
+    if (!historyLoaded && !historyLoading && !historyLoadAttempted) loadHistory();
+    // 补一次加载判断：首屏可能还没填满视口。
+    requestAnimationFrame(maybeAutoLoadMore);
+  }
 
   if (syncHash) {
     try {
@@ -884,8 +893,10 @@ function syncRowCheckboxes() {
 
 function updateHistoryCounts() {
   if (!historyLoaded) {
-    el('tabHistoryCount').textContent = '–';
-    el('historyCount').textContent = '尚未加载';
+    el('tabHistoryCount').textContent = historyLoading ? '…' : '–';
+    el('historyCount').textContent = historyLoading
+      ? '加载中...'
+      : historyLoadFailed ? '加载失败' : '尚未加载';
     return;
   }
 
@@ -1000,11 +1011,16 @@ async function renderHistory() {
 
   // 未加载时不要把空数组渲染成“暂无记录”，否则会被误读成云端没有记录。
   if (!historyLoaded) {
+    const message = historyLoading
+      ? '正在加载历史记录...'
+      : historyLoadFailed
+        ? '历史记录加载失败，点击「查询历史」重试'
+        : '尚未加载历史记录，切换到本页会自动加载';
     historyView = [];
     historyRendered = 0;
     updateHistoryCounts();
     updateHistorySelectionUI();
-    tbody.replaceChildren(createEmptyHistoryRow('尚未加载历史记录，点击「查询历史」加载'));
+    tbody.replaceChildren(createEmptyHistoryRow(message));
     updateHistoryMoreUI();
     return;
   }
@@ -1116,12 +1132,21 @@ function mergeSessionSavedRecords(records) {
   return merged;
 }
 
-// 只由「查询历史 / 刷新历史」按钮触发；打开页面和切换 Tab 不会请求 `/api/history`。
+// 首次切到历史 Tab 时自动加载；之后只有「刷新历史」按钮会再次请求。
 async function loadHistory() {
+  if (historyLoading) return;
+
+  historyLoadAttempted = true;
+  historyLoading = true;
+  historyLoadFailed = false;
+
   const refreshBtn = el('refreshHistoryBtn');
   const buttonEpoch = ++refreshButtonEpoch;
   refreshBtn.disabled = true;
   setHistoryLoadButton(true);
+
+  // 首次加载时把占位改成「正在加载」；手动刷新时保留当前表格。
+  if (!historyLoaded) renderHistory();
 
   try {
     const res = await fetch(`${API_BASE}/api/history`, { cache: 'no-store' });
@@ -1133,6 +1158,9 @@ async function loadHistory() {
     );
     historyRecords = mergeSessionSavedRecords(historyRecords);
     historyLoaded = true;
+    historyLoadFailed = false;
+    // 成功加载后清掉上一次失败留下的提示。
+    if (historyStatusEl.className === 'error') setHistoryStatus('', '');
 
     // 记录可能在别处被删除，清理已不存在的选中项。
     const availableIds = new Set(
@@ -1147,9 +1175,13 @@ async function loadHistory() {
     console.error('读取历史失败', e);
     const message = '历史记录读取失败：' + e.message;
     setHistoryStatus(message, 'error');
+    historyLoadFailed = true;
     // 请求期间切回查询 Tab 时，错误提示不能只写进隐藏的历史面板。
     if (activeTab !== TAB_HISTORY) setStatus(message, 'error');
   } finally {
+    historyLoading = false;
+    // 失败后刷新占位和计数（成功时 try 里已经渲染过）。
+    if (!historyLoaded) renderHistory();
     if (buttonEpoch === refreshButtonEpoch) setHistoryLoadButton(false);
     // 冷却结束前保持禁用，避免刷新刚完成就再次连点。
     const wait = Math.max(0, (actionCooldowns.get('refreshHistory') || 0) - Date.now());
@@ -1431,7 +1463,7 @@ el('search').addEventListener('click', async () => {
   }
 });
 
-// 手动查询 / 刷新历史记录：唯一会请求 `/api/history` 的入口，2 秒冷却。
+// 手动刷新历史记录：首次切 Tab 已自动加载，之后只有这里会再次请求；3 秒冷却。
 el('refreshHistoryBtn').addEventListener('click', () => {
   if (!takeActionSlot('refreshHistory')) return;
   loadHistory();
@@ -1504,7 +1536,7 @@ initTabs();
 initFormula();
 // 数据编辑和公式自定义初始都处于锁定状态。
 setEditLocked(true);
-// 历史记录不在打开页面时请求：只渲染「尚未加载」，等用户点击「查询历史」再加载。
+// 历史记录不在打开页面时请求：先渲染未加载占位；首次切到历史 Tab 时自动加载。
 renderHistory();
 calc();
 // 云端公式是全站统一来源；读取成功后会覆盖本机缓存并重算。
