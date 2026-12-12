@@ -27,12 +27,32 @@ compatibility_date = "2026-09-01"
 # 上传 source map，线上报错时日志里能看到 worker.js 的行号。
 upload_source_maps = true
 
-# Workers Logs：排查 /api/* 的 500 时有用。
+# Workers Logs / Traces：排查 /api/* 的 500 时有用。
 [observability]
 enabled = true
 # 头部采样率：1 = 记录 100% 的请求（这也是默认值，写出来是为了明确意图）。
 # Cloudflare 按「实际记录并保留的请求数」计费；流量大了可以调低（如 0.1）来省日志费用。
 head_sampling_rate = 1
+# false = 日志和 traces 里保留完整 query string，排查时能看到 identifier / name。
+# 注意这些参数里含明文 EA ID 和玩家名，排查完建议改回 true。
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+# 注意：wrangler.toml 里这个子表叫 issues。
+# Dashboard / API 的 JSON 里叫 issue_detection，写进 TOML 会被当成未知字段：
+# 只提示警告然后忽略，等于这个开关关不掉。
+[observability.issues]
+enabled = false
 
 # worker.js 固定使用绑定名 BF6_HISTORY（KV namespace）。
 # id 必须换成你自己的 namespace id（Cloudflare Dashboard → Storage & databases → KV）。
