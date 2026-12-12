@@ -15,7 +15,8 @@
 #
 # 注意：name 要与已有 Worker 同名；改了名字会新建一个 Worker，访问域名随之变化。
 
-name = "bf6-s-calculator"
+# wrangler.toml
+name = "bf6-svalue-calculator"
 main = "worker.js"
 
 
