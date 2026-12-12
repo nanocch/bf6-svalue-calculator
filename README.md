@@ -2,7 +2,7 @@
 
 基于 **单 Cloudflare Worker + Static Assets + KV** 的 BF6 玩家数据查询与 S 值计算工具：`public/index.html` 是前端，`worker.js` 是后端，两者部署在同一个 Worker、同一个域名下；历史记录和 S 值公式都保存在 KV 中。页面分为「玩家查询与计算」和「历史记录」两个 Tab；数据编辑与公式配置共用同一个管理员解锁，删除历史是另一个独立的密码解锁。
 
-本版包含群内名称、管理密码编辑锁、全局 S 值公式、按 **EA ID 的确定性密文分键** 保存、必填数据校验，以及按 S 值和保存时间排序。每条历史记录单独存放在 `records/ea/e/<密文>`，不再是明文 EA ID key，也不再把所有记录塞进一个会无限增长的 `history.json`；记录中的 EA ID 与 KV key 使用**同一套** HKDF-SHA256 + AES-256-GCM 方案（v2），页面用同一套代码解密和重算 key，KV key、KV 记录和 `/api/history` 都不包含明文 EA ID。玩家名称统一为 `matchedName`。S 值公式保存在 `config/s-formula`，管理员保存后所有访客统一使用。
+本版包含群内名称、管理密码编辑锁、全局 S 值公式、按 **EA ID 的确定性密文分键** 保存、必填数据校验，以及按 S 值和保存时间排序。每条历史记录单独存放在 `records/ea/e/<密文>`，不再是明文 EA ID key，也不再把所有记录塞进一个会无限增长的 `history.json`；记录中的 EA ID 与 KV key 使用**同一套** HKDF-SHA256 + AES-256-GCM 方案（v2），主密钥只保存在 Worker Secret 里，页面只接收密文、不做解密，KV key、KV 记录和 `/api/history` 都不包含明文 EA ID。玩家名称统一为 `matchedName`。S 值公式保存在 `config/s-formula`，管理员保存后所有访客统一使用。
 
 ## 文件用途
 
@@ -22,7 +22,7 @@
 项目保持单文件、单 Worker 部署，文件内部按区块组织：
 
 - `worker.js`：配置 → 通用工具 → 限流 → 记录规范化 → EA 统一加密区块（`EA CRYPTO`）→ KV 历史记录（迁移/读取/删除）→ 后台汇总（`backup.json`）→ 管理员与 Tracker 代理 → 路由处理器（含全局公式读写、手动重建汇总）→ Worker 入口（`/api/*` 走接口，其余交给 `env.ASSETS`）。
-- `public/index.html`：页面结构/样式 → 状态 → 视图 Tab 切换 → S 值公式（云端读取/管理员保存）→ 通用工具 → EA 统一加密区块（与 `worker.js` 逐字一致）→ 玩家查询 → 历史记录渲染（本地搜索 / 滚动分页）→ 管理员密码锁（数据编辑 / 删除历史各自独立）→ 保存 → 搜索 → 初始化。
+- `public/index.html`：页面结构/样式 → 状态 → 视图 Tab 切换 → S 值公式（云端读取/管理员保存）→ 通用工具 → 玩家查询 → 历史记录渲染（本地搜索 / 滚动分页）→ 管理员密码锁（数据编辑 / 删除历史各自独立）→ 保存 → 搜索 → 初始化。页面不含任何加密实现，只接收和使用密文记录里的明文字段。
 - `wrangler.toml`：`name` / `main` / `compatibility_date` → `[observability]` → `[[kv_namespaces]]`（`BF6_HISTORY`）→ `[assets]`（`./public`）→ 注释掉的可选限流绑定。
 - `package.json`：`dev`（`wrangler dev`）、`check`（`wrangler deploy --dry-run`）、`deploy`（`wrangler deploy`）三个脚本，`wrangler` 放在 devDependencies。
 
@@ -55,13 +55,13 @@
 
 ### EA ID 加密（统一方案 v2）
 
-- 只有一套算法：**HKDF-SHA256 派生 + AES-256-GCM**。主密钥 `EA_CRYPTO_SECRET`、版本号 `EA_CRYPTO_VERSION`（当前为 `2`）和派生参数全部集中在代码里的 `EA CRYPTO` 区块，记录和 KV key 共用。
+- 只有一套算法：**HKDF-SHA256 派生 + AES-256-GCM**。主密钥 `EA_CRYPTO_SECRET`、版本号 `EA_CRYPTO_VERSION`（当前为 `2`）和派生参数集中在 `worker.js` 的 `EA CRYPTO` 区块，记录和 KV key 共用。
 - **记录里的 EA ID**：每条记录随机生成 16 字节盐和 12 字节 IV，加密后只保留 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不再有明文 `eaId` 或 `identifier`。
 - **KV key**：为了能用同一个 EA ID 定位同一条记录，盐和 IV 改为由 `HMAC-SHA256` 从 EA ID 确定性派生（SIV 思路），再走同一个 AES-256-GCM。所以 key 本身就是密文：同一 EA ID 永远得到同一个 key，不同 EA ID 得到不同 key。它比 HMAC 哈希多一层——持有主密钥时还能算回来，但密钥不在 KV 里。
 - 确定性加密必然暴露“同一个 EA ID ↔ 同一个 key”这一对应关系（定位记录本来就需要它），但不会泄露 EA ID 明文；记录之间的内容不会因此多暴露。
-- 加密代码是一个整体区块（`worker.js` 与 `public/index.html` 中标记为 `EA CRYPTO BEGIN` / `EA CRYPTO END` 的部分），两处**必须逐字一致**：页面解密 EA ID、删除时重算 key 都走同一套函数。
-- 主密钥硬编码在两个文件里，页面是公开的，因此这层加密只能避免 EA ID 明文出现在接口、KV key 和记录中，**不能防住会读源码的人**；持有密钥的人仍可对候选 EA ID 重算 key 或直接解密。需要真正的保密性时，应改为 Worker 端解密或由用户密码派生密钥。
-- 修改主密钥或派生参数后旧记录将无法解密、旧 key 也无法重算。页面与 Worker 现在一起部署，但仍建议先确认 `public/index.html` 能读旧记录再改 `worker.js`，避免浏览器里缓存的旧页面读不了 v2 记录。
+- 加密实现只存在于 `worker.js` 的 `EA CRYPTO` 区块（`EA CRYPTO BEGIN` / `EA CRYPTO END`）。**页面不再包含任何加密代码**：浏览器只接收密文，不解密、不展示、也不支持按 EA ID 搜索，因此浏览器里没有密钥。
+- 主密钥只保存在 Cloudflare 的 Secret 里（`npx wrangler secret put EA_CRYPTO_SECRET`），不进源码、不进仓库、不下发到浏览器。这层加密用于避免 EA ID 明文出现在 KV key、KV 记录、`/api/history` 响应和 `backup.json` 中；**能拿到 Worker Secret 或 Cloudflare 账号权限的人仍然可以解密**，所以它不是端到端保密。
+- 派生方式与参数都没有变，因此同一个密钥值在升级前后算出的 key 和密文完全一致，已有记录不需要迁移。但**更换主密钥**会让旧密钥加密的记录无法解密、旧 key 也无法重算（页面已不持有密钥，不能再协助迁移），换密钥前请先想清楚旧数据怎么处理。
 - 旧格式（v1：HMAC key + 另一套 HKDF info）在读取 `/api/history` 或下次保存时会自动迁移：先用 v1 参数解密出 EA ID，再用 v2 重新加密、写入新 key 并删除旧 key，`recordId` 保留不变。
 
 ## 2. 本地部署（推荐）
@@ -100,13 +100,30 @@ npx wrangler login
 
 `npm install` 会按 `package.json` 装好 wrangler（等价于手动 `npm install -D wrangler`），`package-lock.json` 已随仓库提供；`wrangler login` 会打开浏览器，让你授权 Cloudflare 账号。
 
-### 3. 配置管理密码（只做一次）
+### 3. 配置 Secret（只做一次）
 
 ```powershell
+# 管理密码（页面编辑解锁、删除、写公式用）
 npx wrangler secret put ADMIN_PASSWORD
+
+# EA ID 加密主密钥（至少 32 个字符，建议用 32 字节随机数的十六进制）
+npx wrangler secret put EA_CRYPTO_SECRET
 ```
 
-按提示输入密码。Secret 存在 Cloudflare 上，不写进代码或仓库，重新部署也不会被删除。**只放 Secret**：不要写进 `worker.js` / `public/index.html`，也不要提交到 Git；本地调试用 `.dev.vars`（已在 `.gitignore` 里）。
+`EA_CRYPTO_SECRET` 可以这样生成（64 个十六进制字符）：
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+按提示分别输入。Secret 存在 Cloudflare 上，不写进代码或仓库，重新部署也不会被删除。**只放 Secret**：不要写进 `worker.js` / `public/index.html`，也不要提交到 Git；本地调试用 `.dev.vars`（已在 `.gitignore` 里），每行一个 `KEY=VALUE`：
+
+```text
+ADMIN_PASSWORD=你的管理密码
+EA_CRYPTO_SECRET=生成出来的十六进制串
+```
+
+未配置 `EA_CRYPTO_SECRET`（或仍使用占位符、长度不足 32）时，`/api/history` 和 `/api/save` 会返回 `503` 并提示具体操作，避免带着弱密钥上线。
 
 ### 4. 部署
 
@@ -147,7 +164,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - `API_BASE` 为空字符串，页面用相对路径请求：`fetch('/api/history')` 就是当前域名的接口，不存在跨域，也不用再配 CORS。
 - 静态文件命中时请求不会进入 Worker；只有 `/api/*` 和找不到的路径才会执行 `worker.js`（入口对非 `/api/` 路径仍会调用 `env.ASSETS.fetch` 兜底）。
 - Worker 里的 CORS 头保留着，只用于兼容旧的分域部署（Pages 页面 + Worker 接口）。
-- 需要分域部署（页面在 A 域名、接口在 B 域名）时，把 `public/index.html` 的 `API_BASE` 改成 Worker 地址（不要以 `/` 结尾），再单独部署页面；改完注意 `public/index.html` 与 `worker.js` 的 `EA CRYPTO` 区块仍要逐字一致。
+- 需要分域部署（页面在 A 域名、接口在 B 域名）时，把 `public/index.html` 的 `API_BASE` 改成 Worker 地址（不要以 `/` 结尾），再单独部署页面；加密只发生在 Worker 侧，页面改动不涉及密钥。
 
 `node_modules/`、`.wrangler/` 和 `.dev.vars` 都在 `.gitignore` 里，不会污染提交。
 
@@ -204,10 +221,10 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - `/api/history` 先分页 `list` 出 `records/` 下的 key，再按每批 100 个 key 批量读取，最后返回记录数组；批量读只算 1 次 KV 操作，因此不会随记录数线性增加读取次数。如果运行时或旧版本不支持数组批量读取，会自动回退为逐条读取。
 - 支持按 S 值降序/升序、保存时间最新/最早切换；排序在前端完成，`/api/history` 按 key 的字典序返回。
 - 列表默认只渲染 50 条，向下滚动到接近底部时自动追加下一批（每批 50 条），也可以点「加载更多」；表格下方显示「已显示 X / Y 条」。排序或搜索后回到第一页。
-- 搜索框在浏览器本地过滤群内名称、玩家名和数值 EA ID（不区分大小写，输入后 220ms 生效，回车立即执行）。数值 EA ID 需要先解密，第一次输入搜索词时会分块解密剩余记录（超过 200 条会显示进度提示），之后走缓存，不再重复解密；同一份解密结果也用于表格里的「EA ID」列。
+- 搜索框在浏览器本地过滤群内名称与玩家名（不区分大小写，输入后 220ms 生效，回车立即执行）。数值 EA ID 已加密存储且页面不持有解密密钥，因此**不支持按 EA ID 搜索**，也不需要为搜索做任何解密。
 - 表头「全选」只选中当前搜索结果，不会选中被搜索过滤掉的记录；改变搜索词会清空已勾选的记录，避免误删看不见的行。
-- 表格列：最左侧多选框、群内名称、玩家名称、EA ID、S 值、平台、KPM、K/D、真人击杀、等级、保存时间。其中「玩家名称」展示 `matchedName`，「EA ID」列展示浏览器本地解密出的数值 EA ID（等宽字体，内容超宽时自动换行）；群内名称和玩家名称列固定宽度，内容超宽时在单元格内左右滚动，不会撑开表格或挤占其他列。S 值列位于 EA ID 之后、平台之前。
-- 页面拿到历史记录后，用同一套加密代码在浏览器本地解密 EA ID（兼容 v1 旧记录）；解密结果用于表格的「EA ID」列、搜索匹配和删除时重算 key，解密失败时该列留空、也无法按数值 EA ID 搜索，删除会走 `recordId` 兜底。
+- 表格列：最左侧多选框、群内名称、「EA ID」、S 值、平台、KPM、K/D、真人击杀、等级、保存时间。其中「EA ID」这一列表头沿用旧名，实际展示的是玩家名称 `matchedName`（数值 EA ID 已加密存储、不再展示）；群内名称和玩家名称列固定宽度，内容超宽时在单元格内左右滚动，不会撑开表格或挤占其他列。
+- 页面拿到历史记录后不做解密：EA ID 只有密文，表格只用记录里的明文字段（玩家名称、群内名称、各项数值）渲染。
 - 历史记录中的 `kills` 字段统一按真人击杀解读；早期按总击杀（含 AI）保存的旧记录没有标记，与新记录不可直接比较，需要时请用新口径重新查询保存。
 - 旧记录中的 `name` 会映射为 `matchedName`，`identifier` 会转为 `eaId`。旧版 `history.json` 在首次访问时自动拆分并加密，然后删除旧数组。
 - 上一版留下的 per-key 记录（v1 的 `records/ea/h/<64 位十六进制>` 和更早的 `records/ea/<明文 EA ID>`），会在 `/api/history` 读取或下次保存时自动迁移到 `records/ea/e/<密文>`，因此第一次读取会多花一点时间；同一 EA ID 的新旧 key 同时存在时保留时间较新的一条。
@@ -217,10 +234,10 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 - 历史表格每行左侧有多选框，表头复选框可以全选当前筛选结果；选中后点击“删除选中 (N)”。
 - 删除需要先在「历史记录」Tab 顶部的密码框输入 `ADMIN_PASSWORD` 并点击「解锁删除」；这个解锁与 02 区域的数据编辑解锁互相独立，未解锁时点击删除会提示先解锁。
-- 前端调用 `POST /api/delete`，请求头 `X-Admin-Password`，请求体 `{ "records": [{ "recordId": "...", "key": "records/ea/e/..." }] }`，一次最多 500 条；页面会按每批 100 条提交，避免选中几百条时超过服务端 32 KiB 的请求体上限。
+- 前端调用 `POST /api/delete`，请求头 `X-Admin-Password`，请求体 `{ "records": [{ "recordId": "..." }] }`（`key` 可选，服务端按 `recordId` 定位），一次最多 500 条；页面会按每批 100 条提交，避免选中几百条时超过服务端 32 KiB 的请求体上限。
 - 某一批删除失败时，已经成功的批次会从页面移除，剩余记录保持选中，可以直接重试。
-- 页面先用同一套加密代码解密出 EA ID，再用确定性加密算出 `records/ea/e/<密文>`（尚未迁移的 v1 记录改用旧的 HMAC key），把 key 传给 Worker；删除请求本身不携带明文 EA ID。
-- Worker 校验 key 前缀后直接 `kv.delete(key)`，不需要扫描整个历史；没有 EA ID 的记录由页面传 `records/legacy/<recordId>`，key 不存在或没传时回退到按 `recordId` 查找删除。
+- 删除请求只携带 `recordId`，既不含明文 EA ID，也不需要页面重算 key；服务端按 `recordId` 定位记录。
+- Worker 收到 `recordId` 后按记录内容匹配并删除；如果请求里带了 `key`（旧页面或无 EA ID 的记录），则先校验 key 前缀再直接 `kv.delete(key)`，key 不存在时回退到按 `recordId` 查找删除。
 - 删除成功返回 `{ "status": "success", "deleted": N, "deletedIds": [...] }`；密码错误返回 `401`，未配置 `ADMIN_PASSWORD` 返回 `503`。
 - KV 删除也是最终一致性；页面会先在本地移除已删除记录，避免刷新后短时间内重新出现。
 
@@ -290,9 +307,9 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - `/api/verify-password`：密码正确返回 `{ "status": "ok" }`；密码错误返回 `401`；未配置 `ADMIN_PASSWORD` 时返回 `503`。
 - `/api/formula`：`GET` 返回 `{ "formula": { "weights": {...}, "baselines": {...} }, "updatedAt": "..." }`，KV 中没有配置时返回默认公式；`POST` 需要请求头 `X-Admin-Password`，请求体 `{ "formula": { "weights": { "kpm": 50, "kd": 40, "kills": 5, "level": 5 }, "baselines": { "kpm": 1.1, "kd": 1.7, "kills": 15000, "level": 400 } } }`，权重必须在 0–100 之间、基准值必须大于 0。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，公式格式不正确 `400`，请求体上限 8 KiB。
 - `/api/save` 请求体上限为 64 KiB，超过返回 `413`；JSON 无效或字段校验失败返回 `400`；KV 写入失败返回 `500`。
-- `/api/delete` 请求体 `{ "records": [{ "recordId": "...", "key": "records/ea/e/..." }] }`（也兼容旧的 `{ "recordIds": [...] }`），请求头 `X-Admin-Password`；成功返回 `{ "status": "success", "deleted": 2, "deletedIds": ["..."] }`。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，没有选择记录 `400`，超过 500 条 `400`，请求体超过 32 KiB `413`。
+- `/api/delete` 请求体 `{ "records": [{ "recordId": "..." }] }`（`key` 可选，也兼容旧的 `{ "recordIds": [...] }`），请求头 `X-Admin-Password`；成功返回 `{ "status": "success", "deleted": 2, "deletedIds": ["..."] }`。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，没有选择记录 `400`，超过 500 条 `400`，请求体超过 32 KiB `413`。
 - `/api/backup`：`POST`，请求头 `X-Admin-Password`，无请求体。立即重建 `backup.json`，成功返回 `{ "status": "success", "key": "backup.json", "count": 12, "updatedAt": "..." }`；密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，写入失败 `500`，`GET` 等其他方法返回 `405`。
-- `/api/history` 返回的每条记录包含 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不包含明文 `eaId`；页面负责解密。
+- `/api/history` 返回的每条记录包含 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不包含明文 `eaId`；页面不解密，只用记录里的明文字段（玩家名称、群内名称、各项数值）渲染表格。
 - `POST /api/save` 请求体中的 `eaId` 会通过 HTTPS 传给 Worker，Worker 收到后立即加密再写入 KV。
 
 `POST /api/save` 请求体示例：
@@ -374,9 +391,9 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 - `POST /api/save` 没有鉴权。任何能访问站点的人都可以新增或覆盖记录；`ADMIN_PASSWORD` 用于 `/api/verify-password` 校验、页面编辑解锁、`/api/delete` 和写入 `/api/formula`，不是保存接口的访问控制。公开部署前建议给保存接口增加鉴权，或使用 Cloudflare Access / WAF / Rate Limiting 限制访问。
 - 默认限流是单 isolate 的内存计数（未配置 `RATE_LIMITER` 绑定时），只能缓解同一实例上的突发请求，不能替代 Cloudflare WAF / Rate Limiting，也不能阻止分布式来源的滥用。
-- EA ID 的加密密钥同时硬编码在公开的 `public/index.html` 中，因此加密只能避免明文出现在 KV key、KV 记录和 `/api/history` 响应里，不能阻止会读页面源码的人解密或对候选 EA ID 重算 key。
+- EA ID 的加密密钥只存在于 Worker Secret（`EA_CRYPTO_SECRET`），源码和页面都不包含它，因此匿名访客无法从页面或接口拿到明文 EA ID。能拿到该 Secret 或 Cloudflare 账号权限的人仍可解密，所以这是存储层保护，不是端到端保密。
 - KV 的 key 是确定性 AES-GCM 密文，不含明文 EA ID；持有共享密钥的人仍可对候选 EA ID 重算 key 并比对，但这比直接暴露明文多一层保护。
-- 修改 `worker.js` 或 `public/index.html` 中的 `EA_CRYPTO_SECRET`（或派生参数、版本号）会导致已有记录无法解密，旧 key 也无法重算，部署前请确认两处逐字一致。
+- 修改或更换 `EA_CRYPTO_SECRET`（或派生参数、版本号）会导致已有记录无法解密、旧 key 也无法重算；页面已不持有密钥，不能再协助迁移。只改代码不动密钥时，派生结果完全一致，无需迁移。
 - 旧版本留下的 `backups/` 可能包含明文 EA ID，建议清理；当前版本不再写备份。
 - `/api/history` 公开可读；接口 CORS 为 `*`。
 - KV 是最终一致性存储，多人几乎同时保存同一条记录时仍可能出现读-改-写覆盖竞争；当前方案适合低频记录，不是强事务数据库。
@@ -393,6 +410,8 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 | `npm install` 提示 Node 版本过低 | wrangler 4 要求 Node **22.19+**，升级 Node LTS 后重跑 `npm install`。 |
 | 部署报 `[assets]` 或 `assets` 未知字段 | 本地 wrangler 太旧；`npm i -D wrangler@latest` 后重新部署。 |
 | `503`，提示未配置 `ADMIN_PASSWORD` | 在 Worker 的 Variables and Secrets 中添加 Secret `ADMIN_PASSWORD`，保存后重新部署。 |
+| `503`，提示未配置 `EA_CRYPTO_SECRET` | 执行 `npx wrangler secret put EA_CRYPTO_SECRET` 填入至少 32 个字符的随机密钥（不要用占位符），然后重新访问页面。 |
+| 历史记录显示「解密失败」 | 该提示已随版本移除；若仍看到，说明浏览器缓存了旧页面，强制刷新即可。 |
 | `/api/history` 或保存返回 `500` | 检查 KV 绑定名是否为 `BF6_HISTORY`，以及 namespace 是否可用。 |
 | `502`，提示 BF6 Tracker 请求失败 | 检查上游 API 是否可访问、路径或参数是否变化，以及 Cloudflare 是否被上游限制。 |
 | `400`，提示查询数据不完整 | Tracker 返回的 KPM、K/D、真人击杀或等级缺失/无效，重新查询或换用其他玩家数据。 |
@@ -406,9 +425,8 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 | 页面与接口不同域，提示跨域/混合内容 | 页面里 `API_BASE` 被改成了别的地址；同域部署时应为空字符串。 |
 | 保存公式提示 `401` | 管理密码错误、已修改或页面已重新锁定；重新解锁后再保存。 |
 | 删除后刷新又出现 | KV 删除是最终一致性；页面已在本地移除，稍后刷新即可。 |
-| 表格里的「EA ID」列是空的 | 浏览器本地解密失败：页面与记录的加密方案/主密钥不一致，或该记录本身没有数值 EA ID（`records/legacy/` 旧数据）。 |
-| 「玩家名称」和「EA ID」两列有什么区别 | 「玩家名称」是 Tracker 上的 `matchedName`，「EA ID」是浏览器本地解密出的数值 EA ID。 |
-| 按数值 EA ID 搜索不到记录 | 数值 EA ID 需要先在浏览器解密：记录损坏、页面与 Worker 的 `EA_CRYPTO` 区块不一致，或该记录本身没有数值 EA ID（`records/legacy/` 旧数据）时都无法匹配。 |
+| 表格里的「EA ID」列显示的是玩家名称 | 表头沿用旧名，数值 EA ID 已加密存储、不再展示。 |
+| 换了 `EA_CRYPTO_SECRET` 后历史记录读不出来 | 旧记录由旧密钥加密，无法用新密钥解密；页面也不再持有密钥，无法协助迁移。换密钥前请先决定旧数据如何处理。 |
 | 空 KV 首次插入或同 EA ID 更新出现 `backups/` | 当前版本任何保存都不会写 backup；如果出现，说明部署的是旧版 Worker。旧版初始版本每次保存都会写 `backups/<时间戳>.json`，请重新部署当前 `worker.js` 并清理旧 key。 |
 | KV 里有记录但历史为空 | 确认 Worker 是当前版本；`/api/history` 只读取 `records/ea/` 和 `records/legacy/`，旧 `history.json` 和旧的 `records/ea/<EA ID>` key 会在首次访问时自动迁移。 |
 | KV 里没有 `backup.json` 或内容不更新 | 该文件只在保存/删除成功后重建；刚部署、只改过数据或迁移后还没触发写操作时，调用一次 `POST /api/backup`（带 `X-Admin-Password`）即可生成/校准。它是后台汇总，页面不显示它，也不影响历史列表。 |
@@ -421,7 +439,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 - 本项目为个人非官方工具，与 Electronic Arts、DICE 及 BF6 Tracker 均无关联，也未获得其授权或认可；相关商标与内容归各自所有者。
 - 玩家数据来自 BF6 Tracker 公开接口，可能存在延迟、缺失或不准确；S 值按本页自定义公式计算，仅供群内娱乐参考，不代表官方评价，也不构成任何排名或资格认定，请以游戏内和 BF6 Tracker 官方页面为准。
-- 历史记录中的玩家 EA ID 已加密存储，KV 记录与 `/api/history` 响应中不含明文 EA ID；玩家名称、群内名称和各项数值仍为明文。加密密钥同时包含在公开的页面源码中，该措施只避免 EA ID 明文出现在存储和接口里，不构成保密承诺。KV key 使用确定性密文，同一 EA ID 始终对应同一个 key，这是更新记录所必需的。
+- 历史记录中的玩家 EA ID 已加密存储，KV 记录与 `/api/history` 响应中不含明文 EA ID；玩家名称、群内名称和各项数值仍为明文。加密主密钥只保存在 Worker Secret 中，不下发到浏览器，页面不解密也不展示 EA ID。该措施避免 EA ID 明文出现在存储和接口里，但不构成端到端保密（持有 Worker Secret 者仍可解密）。KV key 使用确定性密文，同一 EA ID 始终对应同一个 key，这是更新记录所必需的。
 - 本项目按“现状”提供，不对可用性、准确性或适用性作任何担保；因使用或无法使用本项目造成的任何直接或间接损失，作者不承担责任。
 - 如权利人认为页面内容（包括玩家数据、名称或商标）侵犯其合法权益，请发送邮件至 `luckychenwut@gmail.com`，核实后会尽快删除或调整相关内容。
 - 本项目仅供交流学习使用，请勿将页面数据用于商业用途、对外排名或骚扰他人。

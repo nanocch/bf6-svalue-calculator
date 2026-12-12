@@ -231,15 +231,20 @@ function sanitizeRecord(record) {
   return sanitized;
 }
 
-// ===== EA CRYPTO BEGIN（worker.js 与 index.html 必须逐字一致）=====
+// ===== EA CRYPTO BEGIN =====
 // 统一加密方案 v2：同一主密钥、同一 HKDF-SHA256 派生、同一 AES-256-GCM。
 // 1) 记录里的 eaId 字段：每条记录随机盐 + 随机 IV；
 // 2) KV 记录 key：盐和 IV 由 HMAC 从 EA ID 确定性派生（SIV 思路），
 //    因此同一 EA ID 永远得到同一个 key，key 本身就是密文而不是哈希。
-// 主密钥只保留占位符，不要提交真实值（本仓库为公开模板）。
-// 部署前用自己的 64 位十六进制密钥替换；worker.js 与 index.html 的 EA CRYPTO 区块必须逐字一致。
-const EA_CRYPTO_SECRET =
+// 主密钥只存在于 Worker 的 Secret 里，源码和页面都不再包含它：
+//   npx wrangler secret put EA_CRYPTO_SECRET
+// 页面只拿密文，不解密也不展示 EA ID，所以不需要这份密钥。
+// 派生方式与 v2 完全一致：同一个密钥值在升级前后算出的 key 和密文不变，
+// 已有记录不需要迁移。
+const EA_CRYPTO_SECRET_PLACEHOLDER =
   "REPLACE_WITH_YOUR_OWN_64_HEX_MASTER_KEY";
+const EA_CRYPTO_SECRET_MIN_LENGTH = 32;
+let EA_CRYPTO_SECRET = "";
 const EA_CRYPTO_VERSION = 2;
 const EA_CRYPTO_RECORD_PREFIX = "records/ea/e/";
 const EA_CRYPTO_INFO_ENC = "bf6-ea-id-v2";
@@ -512,6 +517,23 @@ async function eaSealRecord(record, eaId) {
   const sealed = await eaSeal(eaId, salt, iv);
 
   return sealed ? { ...next, ...sealed } : next;
+}
+
+// 每个请求开始时注入 Secret（一次部署内值恒定），并清掉按旧值缓存的派生 key，
+// 避免换密钥后继续沿用上一个密钥算出的缓存。
+function eaConfigure(env) {
+  const next = String((env && env.EA_CRYPTO_SECRET) || "").trim();
+
+  if (next !== EA_CRYPTO_SECRET) {
+    EA_CRYPTO_SECRET = next;
+    eaHkdfKeyPromise = null;
+    eaMacKeyPromise = null;
+  }
+
+  return (
+    EA_CRYPTO_SECRET.length >= EA_CRYPTO_SECRET_MIN_LENGTH &&
+    EA_CRYPTO_SECRET !== EA_CRYPTO_SECRET_PLACEHOLDER
+  );
 }
 // ===== EA CRYPTO END =====
 
@@ -1560,6 +1582,19 @@ export default {
         429,
         { "Retry-After": "60" }
       );
+    }
+
+    // 加密接口依赖 Worker Secret。缺配置时直接给出可操作的 503，
+    // 而不是让每条记录都抛“服务器内部错误”。
+    if (
+      !eaConfigure(env) &&
+      (url.pathname === "/api/history" ||
+        url.pathname === "/api/save")
+    ) {
+      return jsonResponse({
+        error:
+          "Worker 尚未配置 EA_CRYPTO_SECRET：请执行 npx wrangler secret put EA_CRYPTO_SECRET，填入至少 32 个字符的随机密钥（不要使用占位符）"
+      }, 503);
     }
 
     try {

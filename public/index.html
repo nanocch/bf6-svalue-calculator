@@ -275,8 +275,6 @@ let editPassword = '';
 let historyRecords = [];
 let selectedRecordIds = new Set();
 const deletedRecordIds = new Set();
-// recordId -> 明文 EA ID（解密失败为“解密失败”），用于搜索筛选、删除时复用，避免重复解密。
-const historyEaIdText = new Map();
 // 当前筛选 + 排序后的记录，以及已经渲染到表格里的条数（前端滚动分页）。
 let historyView = [];
 let historyRendered = 0;
@@ -284,7 +282,7 @@ let historySearchQuery = '';
 let historySearchTimer = null;
 let historyScrollScheduled = false;
 const HISTORY_PAGE_SIZE = 50;
-// 删除接口单次请求体上限 32KiB，每条 key 约 140 字节，100 条一批足够安全。
+// 删除接口单次请求体上限 32KiB，每条只带 recordId（约 40 字节），100 条一批足够安全。
 const DELETE_BATCH_SIZE = 100;
 // 客户端限流：连点或脚本重复触发时，同一个动作在冷却期内只执行一次。
 const ACTION_COOLDOWN_MS = {
@@ -740,316 +738,6 @@ function clearMatches() {
   matchesEl.style.display = 'none';
 }
 
-// ===== EA ID 解密与分键 =====
-// 页面用和 Worker 完全相同的加密方案：解密记录里的 eaId，
-// 再用确定性密文反推出记录 key（删除记录时使用）。
-// ===== EA CRYPTO BEGIN（worker.js 与 index.html 必须逐字一致）=====
-// 统一加密方案 v2：同一主密钥、同一 HKDF-SHA256 派生、同一 AES-256-GCM。
-// 1) 记录里的 eaId 字段：每条记录随机盐 + 随机 IV；
-// 2) KV 记录 key：盐和 IV 由 HMAC 从 EA ID 确定性派生（SIV 思路），
-//    因此同一 EA ID 永远得到同一个 key，key 本身就是密文而不是哈希。
-// 主密钥只保留占位符，不要提交真实值（本仓库为公开模板）。
-// 部署前用自己的 64 位十六进制密钥替换；worker.js 与 index.html 的 EA CRYPTO 区块必须逐字一致。
-const EA_CRYPTO_SECRET =
-  "REPLACE_WITH_YOUR_OWN_64_HEX_MASTER_KEY";
-const EA_CRYPTO_VERSION = 2;
-const EA_CRYPTO_RECORD_PREFIX = "records/ea/e/";
-const EA_CRYPTO_INFO_ENC = "bf6-ea-id-v2";
-const EA_CRYPTO_INFO_MAC = "bf6-ea-mac-v2";
-const EA_CRYPTO_INFO_KEY = "bf6-ea-key-v2";
-const EA_CRYPTO_AAD = "bf6-ea-id-v2";
-const EA_CRYPTO_SALT_BYTES = 16;
-const EA_CRYPTO_IV_BYTES = 12;
-// v1 旧格式参数：只用于兼容读取和迁移旧记录。
-const EA_CRYPTO_V1_INFO_ENC = "bf6-ea-id-v1";
-const EA_CRYPTO_V1_KEY_INFO = "bf6-kv-key-v1:";
-
-const eaEncoder = new TextEncoder();
-const eaDecoder = new TextDecoder();
-
-function eaHexOf(bytes) {
-  let hex = "";
-
-  for (const byte of bytes) {
-    hex += byte.toString(16).padStart(2, "0");
-  }
-
-  return hex;
-}
-
-function eaBytesOf(hex) {
-  if (
-    typeof hex !== "string" ||
-    hex.length % 2 !== 0 ||
-    /[^0-9a-f]/i.test(hex)
-  ) {
-    throw new Error("无效的加密数据");
-  }
-
-  const bytes = new Uint8Array(hex.length / 2);
-
-  for (let i = 0; i < bytes.length; i += 1) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-
-  return bytes;
-}
-
-let eaHkdfKeyPromise = null;
-
-function eaHkdfKey() {
-  if (!eaHkdfKeyPromise) {
-    eaHkdfKeyPromise = (async () => {
-      try {
-        return await crypto.subtle.importKey(
-          "raw",
-          eaEncoder.encode(EA_CRYPTO_SECRET),
-          "HKDF",
-          false,
-          ["deriveKey"]
-        );
-      } catch (error) {
-        eaHkdfKeyPromise = null;
-        throw error;
-      }
-    })();
-  }
-
-  return eaHkdfKeyPromise;
-}
-
-// 由主密钥 + 盐 + info 派生 AES-256-GCM key。
-async function eaCipherKey(salt, info) {
-  return crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt,
-      info: eaEncoder.encode(info)
-    },
-    await eaHkdfKey(),
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
-}
-
-let eaMacKeyPromise = null;
-
-// 同一个主密钥派生的 HMAC key，只用于确定性派生盐和 IV。
-function eaMacKey() {
-  if (!eaMacKeyPromise) {
-    eaMacKeyPromise = (async () => {
-      try {
-        return await crypto.subtle.deriveKey(
-          {
-            name: "HKDF",
-            hash: "SHA-256",
-            salt: eaEncoder.encode("bf6-ea-v2"),
-            info: eaEncoder.encode(EA_CRYPTO_INFO_MAC)
-          },
-          await eaHkdfKey(),
-          { name: "HMAC", hash: "SHA-256", length: 256 },
-          false,
-          ["sign"]
-        );
-      } catch (error) {
-        eaMacKeyPromise = null;
-        throw error;
-      }
-    })();
-  }
-
-  return eaMacKeyPromise;
-}
-
-async function eaSign(text) {
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    await eaMacKey(),
-    eaEncoder.encode(text)
-  );
-
-  return new Uint8Array(signature);
-}
-
-// 由 EA ID 确定性派生盐和 IV：同一 EA ID 每次得到完全相同的值。
-async function eaFixedSaltIv(eaId) {
-  const salt = await eaSign(`${EA_CRYPTO_INFO_KEY}:salt:${eaId}`);
-  const iv = await eaSign(`${EA_CRYPTO_INFO_KEY}:iv:${eaId}`);
-
-  return {
-    salt: salt.slice(0, EA_CRYPTO_SALT_BYTES),
-    iv: iv.slice(0, EA_CRYPTO_IV_BYTES)
-  };
-}
-
-function eaRandomSaltIv() {
-  return {
-    salt: crypto.getRandomValues(
-      new Uint8Array(EA_CRYPTO_SALT_BYTES)
-    ),
-    iv: crypto.getRandomValues(
-      new Uint8Array(EA_CRYPTO_IV_BYTES)
-    )
-  };
-}
-
-async function eaEncrypt(plain, salt, iv, info, aad) {
-  const algorithm = { name: "AES-GCM", iv };
-
-  if (aad) algorithm.additionalData = eaEncoder.encode(aad);
-
-  const cipher = await crypto.subtle.encrypt(
-    algorithm,
-    await eaCipherKey(salt, info),
-    eaEncoder.encode(plain)
-  );
-
-  return new Uint8Array(cipher);
-}
-
-async function eaDecrypt(cipher, salt, iv, info, aad) {
-  const algorithm = { name: "AES-GCM", iv };
-
-  if (aad) algorithm.additionalData = eaEncoder.encode(aad);
-
-  const plain = await crypto.subtle.decrypt(
-    algorithm,
-    await eaCipherKey(salt, info),
-    cipher
-  );
-
-  return eaDecoder.decode(plain);
-}
-
-// 加密 EA ID：随机盐/IV 用于记录字段，确定性盐/IV 用于 KV key。
-async function eaSeal(eaId, salt, iv) {
-  const plain = String(eaId || "").trim();
-
-  if (!plain) return null;
-
-  const cipher = await eaEncrypt(
-    plain,
-    salt,
-    iv,
-    EA_CRYPTO_INFO_ENC,
-    EA_CRYPTO_AAD
-  );
-
-  return {
-    eaIdCipher: eaHexOf(cipher),
-    eaIdSalt: eaHexOf(salt),
-    eaIdIv: eaHexOf(iv),
-    eaIdEncVersion: EA_CRYPTO_VERSION
-  };
-}
-
-// 解密记录里的 EA ID；v1 旧格式仍然可以读。
-async function eaOpen(record) {
-  if (
-    !record ||
-    !record.eaIdCipher ||
-    !record.eaIdSalt ||
-    !record.eaIdIv
-  ) {
-    return "";
-  }
-
-  const version = Number(record.eaIdEncVersion) || 1;
-
-  try {
-    return await eaDecrypt(
-      eaBytesOf(record.eaIdCipher),
-      eaBytesOf(record.eaIdSalt),
-      eaBytesOf(record.eaIdIv),
-      version >= 2
-        ? EA_CRYPTO_INFO_ENC
-        : EA_CRYPTO_V1_INFO_ENC,
-      version >= 2 ? EA_CRYPTO_AAD : ""
-    );
-  } catch {
-    return "";
-  }
-}
-
-// KV 记录 key：确定性加密后的 EA ID，同一 EA ID 永远得到同一个 key。
-async function eaRecordKey(eaId) {
-  const plain = String(eaId || "").trim();
-
-  if (!plain) return "";
-
-  const { salt, iv } = await eaFixedSaltIv(plain);
-  const sealed = await eaSeal(plain, salt, iv);
-
-  return sealed
-    ? `${EA_CRYPTO_RECORD_PREFIX}${sealed.eaIdCipher}`
-    : "";
-}
-
-// v1 旧 key（HMAC 哈希）：只用来兼容删除尚未迁移的旧记录。
-async function eaLegacyRecordKey(eaId) {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    eaEncoder.encode(EA_CRYPTO_SECRET),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    eaEncoder.encode(
-      `${EA_CRYPTO_V1_KEY_INFO}${String(eaId || "").trim()}`
-    )
-  );
-
-  return `records/ea/h/${eaHexOf(
-    new Uint8Array(signature)
-  )}`;
-}
-
-// 把记录里的明文 eaId 换成 v2 密文，并清掉旧字段。
-async function eaSealRecord(record, eaId) {
-  const next = { ...record };
-
-  delete next.eaId;
-  delete next.identifier;
-  delete next.eaIdCipher;
-  delete next.eaIdSalt;
-  delete next.eaIdIv;
-  delete next.eaIdEncVersion;
-
-  const { salt, iv } = eaRandomSaltIv();
-  const sealed = await eaSeal(eaId, salt, iv);
-
-  return sealed ? { ...next, ...sealed } : next;
-}
-// ===== EA CRYPTO END =====
-
-const eaIdDecryptCache = new Map();
-
-// 页面按密文缓存解密结果，滚动分页时不会重复解密。
-async function decryptEaId(row) {
-  if (!row || !row.eaIdCipher || !row.eaIdSalt || !row.eaIdIv) return '';
-
-  const cacheKey = `${row.eaIdCipher}:${row.eaIdSalt}:${row.eaIdIv}:${row.eaIdEncVersion || 1}`;
-  if (eaIdDecryptCache.has(cacheKey)) return eaIdDecryptCache.get(cacheKey);
-
-  const task = eaOpen(row).then(text => {
-    if (!text) throw new Error('EA ID 解密失败');
-    return text;
-  });
-  eaIdDecryptCache.set(cacheKey, task);
-
-  try {
-    return await task;
-  } catch (error) {
-    eaIdDecryptCache.delete(cacheKey);
-    throw error;
-  }
-}
-
 // ===== 玩家查询 =====
 
 function fillFromProfile(profile, rank, identifier, name) {
@@ -1199,29 +887,8 @@ function updateHistoryMoreUI() {
   el('loadMoreHistoryBtn').disabled = remaining <= 0;
 }
 
-async function eaIdTextFor(record) {
-  if (!record) return '';
-
-  const recordId = record.recordId || '';
-  if (recordId && historyEaIdText.has(recordId)) {
-    return historyEaIdText.get(recordId);
-  }
-
-  let text;
-  try {
-    text = await decryptEaId(record);
-  } catch (error) {
-    console.error('EA ID 解密失败', error);
-    text = '解密失败';
-  }
-
-  if (recordId) historyEaIdText.set(recordId, text);
-  return text;
-}
-
 function matchesHistoryQuery(record, query) {
-  const eaId = historyEaIdText.get(record.recordId) || '';
-  return [record.groupName, record.matchedName || record.name, eaId]
+  return [record.groupName, record.matchedName || record.name]
     .some(value => String(value || '').toLowerCase().includes(query));
 }
 
@@ -1308,31 +975,6 @@ function createEmptyHistoryRow(message = '暂无记录') {
   return tr;
 }
 
-// 搜索匹配 EA ID 时必须先拿到全部明文；分块解密，避免一次 Promise.all 卡住主线程。
-async function decryptAllEaIdsForSearch(token) {
-  const pending = historyRecords.filter(row =>
-    row.recordId && !historyEaIdText.has(row.recordId)
-  );
-
-  if (!pending.length) return true;
-
-  const showProgress = pending.length > 200;
-  if (showProgress) {
-    setHistoryStatus(`正在解密 ${pending.length} 条记录以支持 EA ID 搜索…`, 'loading');
-  }
-
-  for (let i = 0; i < pending.length; i += 200) {
-    await Promise.all(pending.slice(i, i + 200).map(eaIdTextFor));
-
-    if (token !== historyRenderToken) return false;
-
-    await new Promise(resolve => setTimeout(resolve, 0));
-  }
-
-  if (showProgress) setHistoryStatus('', '');
-  return true;
-}
-
 async function renderHistory() {
   const token = ++historyRenderToken;
   const tbody = document.querySelector('#historyTable tbody');
@@ -1341,7 +983,6 @@ async function renderHistory() {
   let records = historyRecords;
 
   if (query) {
-    if (!(await decryptAllEaIdsForSearch(token))) return;
     records = historyRecords.filter(row => matchesHistoryQuery(row, query));
   }
 
@@ -1415,8 +1056,6 @@ function upsertHistoryRecord(record) {
   if (!record) return;
   if (record.recordId) {
     deletedRecordIds.delete(record.recordId);
-    // 记录内容可能变了（新的盐值/IV），清掉旧明文，渲染时重新解密。
-    historyEaIdText.delete(record.recordId);
   }
   const index = historyRecords.findIndex(item =>
     item.recordId && item.recordId === record.recordId
@@ -1441,15 +1080,12 @@ async function loadHistory(preserveRecord) {
           row => !deletedRecordIds.has(row.recordId)
         );
 
-        // 记录可能在别处被删除，清理已不存在的选中项和解密缓存。
+        // 记录可能在别处被删除，清理已不存在的选中项。
         const availableIds = new Set(
           historyRecords.map(row => row.recordId).filter(Boolean)
         );
         for (const id of [...selectedRecordIds]) {
           if (!availableIds.has(id)) selectedRecordIds.delete(id);
-        }
-        for (const id of [...historyEaIdText.keys()]) {
-          if (!availableIds.has(id)) historyEaIdText.delete(id);
         }
 
         // KV 最终一致性：刚保存的记录可能还没出现在 list 里，先保留本地这份。
@@ -1510,29 +1146,9 @@ async function deleteSelectedRecords() {
   btn.disabled = true;
 
   try {
-    const recordById = new Map(historyRecords.map(row => [row.recordId, row]));
-
-    const items = await Promise.all(ids.map(async recordId => {
-      const record = recordById.get(recordId);
-      const eaId = record ? await eaIdTextFor(record) : '';
-      let key = '';
-
-      if (eaId && eaId !== '解密失败') {
-        try {
-          // v2 记录 key 是确定性密文；尚未迁移的 v1 记录仍用旧的 HMAC key。
-          key = Number(record?.eaIdEncVersion) >= EA_CRYPTO_VERSION
-            ? await eaRecordKey(eaId)
-            : await eaLegacyRecordKey(eaId);
-        } catch {
-          key = '';
-        }
-      } else {
-        // 没有 EA ID 的记录在 legacy key 下；不存在时服务端会回退扫描。
-        key = `records/legacy/${encodeURIComponent(recordId)}`;
-      }
-
-      return { recordId, key };
-    }));
+    // 页面不再持有解密密钥，也就不再重算 KV key：
+    // 只传 recordId，由服务端按 recordId 定位记录并删除。
+    const items = ids.map(recordId => ({ recordId }));
 
     // 服务端单次请求体上限 32KiB，按 100 条一批提交，避免全选几百条时 413。
     const removed = new Set();
@@ -1564,7 +1180,6 @@ async function deleteSelectedRecords() {
       removed.forEach(id => {
         selectedRecordIds.delete(id);
         deletedRecordIds.add(id);
-        historyEaIdText.delete(id);
       });
       await renderHistory();
     }
@@ -1774,7 +1389,7 @@ el('refreshHistoryBtn').addEventListener('click', () => {
   loadHistory();
 });
 
-// 历史记录搜索：本地过滤群内名称、玩家名和数值 EA ID（数值 EA ID 走解密缓存匹配，但不展示）。
+// 历史记录搜索：本地过滤群内名称与玩家名；数值 EA ID 已加密存储，不支持搜索。
 function applyHistorySearch(value) {
   historySearchQuery = value;
   el('clearHistorySearch').hidden = !value.trim();

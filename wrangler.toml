@@ -10,7 +10,8 @@
 #   2. 新建 KV（已有就跳过）：npx wrangler kv namespace create BF6_HISTORY
 #   3. 把 namespace id 填到下面的 [[kv_namespaces]]，替换掉占位符
 #   4. npx wrangler secret put ADMIN_PASSWORD            # 管理密码，只放 Secret，不写进本文件
-#   5. npx wrangler deploy
+#   5. npx wrangler secret put EA_CRYPTO_SECRET          # EA ID 加密主密钥，至少 32 个字符，只放 Secret
+#   6. npx wrangler deploy
 #
 # 注意：name 要与已有 Worker 同名；改了名字会新建一个 Worker，访问域名随之变化。
 
