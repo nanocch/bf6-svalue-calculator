@@ -45,12 +45,12 @@
 | `records/ea/<明文 EA ID>` | 更早的明文 key；首次读取或保存时自动迁移到 `records/ea/e/` 并删除。 |
 | `records/legacy/<recordId>` | 没有 EA ID 的旧记录迁移后的存放位置。 |
 | `config/s-formula` | 全局 S 值公式（权重与基准值），由管理员保存，所有访客读取。 |
-| `backup.json` | 后台汇总快照：当前全部记录（带原始 `key`），每次保存/删除后重建；页面不读取。 |
+| `backup.json` | 后台汇总快照：当前全部记录（带原始 `key`），每次保存/删除后排队重建；页面不读取。 |
 
 - 保存时只读取和写入 `records/ea/e/<密文>` 这一个 key，不再读写整个历史数组；如果发现同 EA ID 的旧 key（明文 key 或 v1 的 HMAC key），会在写入后删除它。
-- `/api/history` 通过 KV `list` 分页列出 `records/` 下的 key，再按每批 100 个 key 批量读取（批量读在 Worker 中只算 1 次操作）；旧格式记录（v1 HMAC key、更早的明文 key）会在这里自动迁移到 v2。`config/s-formula` 不在 `records/` 下，不会被当成历史记录。
+- `/api/history` 用**一次** `list` 前缀 `records/` 拿到全部 key（再筛出 `records/ea/` 和 `records/legacy/`），然后按每批 100 个 key 批量读取（批量读在 Worker 中只算 1 次操作）；旧格式记录（v1 HMAC key、更早的明文 key）会在这里自动迁移到 v2。`config/s-formula` 不在 `records/` 下，不会被当成历史记录。
 - 旧版 `history.json` 会在首次访问时自动拆分为上述独立 key，记录中的 EA ID 会先按统一方案加密再写入，然后删除旧数组。
-- 每次保存或删除成功后还会重建根目录的 `backup.json`（后台汇总，页面不读取），详见下文「后台数据汇总」。
+- 每次保存或删除后都会排队重建根目录的 `backup.json`（后台汇总，页面不读取），每次重建产生 1 次 `list`；如果写操作很多，可以手动触发或改为定时任务，详见下文「后台数据汇总」。
 - 如果想完全重来：在 KV 中删除 `history.json`、`backup.json` 和 `records/` 下的所有 key 即可；`backups/` 不会被读取，可一并清理。要重置公式，删除 `config/s-formula` 或在页面上点「恢复默认公式」后保存。
 
 ### EA ID 加密（统一方案 v2）
@@ -150,7 +150,7 @@ npx wrangler deploy
 
 ### 部署后必做
 
-- 调用一次 `POST /api/backup`（带 `X-Admin-Password`）初始化后台汇总 `backup.json`，之后每次保存/删除都会自动重建。
+- 调用一次 `POST /api/backup`（带 `X-Admin-Password`）初始化后台汇总 `backup.json`；之后每次保存/删除都会自动重建，也可以随时手动调用。
 - 从旧架构（Pages 页面 + 另一个 Worker 接口）迁移时：确认新 Worker 绑定的是**同一个 KV**；验证新版可用后再删旧 Pages 项目和旧 Worker。访问域名以新 Worker 为准。
 
 ### 可选：GitHub 自动部署
@@ -177,10 +177,11 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - 地址栏 hash 同步为 `#query` / `#history`，可以直接用 `https://.../#history` 打开历史记录 Tab；本地用 `file://` 打开时浏览器不允许改写 URL，会自动忽略同步，不影响切换。
 - 历史记录 Tab 会把版心放宽到 1240px，宽表格在桌面端基本不需要横向滚动；其他 Tab 保持 900px。
 - 历史记录表格支持按群内名称、玩家名搜索（数值 EA ID 已加密存储、页面不持有密钥，因此不支持按 EA ID 搜索），并采用前端滚动分页（每批 50 条），详见下面「历史记录与旧数据兼容」。
+- 历史记录默认不在打开页面时加载，切换 Tab 也不会自动请求；进入「历史记录」Tab 后点击「查询历史」才开始请求 `/api/history`，加载成功后按钮变为「↻ 刷新历史」。未加载时表格显示「尚未加载历史记录」，避免被误读成云端没有记录。
 
 ### 防抖与限流
 
-- 前端：「刷新历史」有 2 秒冷却，冷却期间按钮保持禁用，连点不会重复请求 `/api/history`；「查询并填入」0.8 秒、「保存当前记录」1.5 秒、「删除选中」1.5 秒内只接受一次触发；历史搜索框输入仍是 220ms 防抖。
+- 前端：「查询历史 / 刷新历史」有 2 秒冷却，冷却期间按钮保持禁用，连点不会重复请求 `/api/history`；「查询并填入」0.8 秒、「保存当前记录」1.5 秒、「删除选中」1.5 秒内只接受一次触发；历史搜索框输入仍是 220ms 防抖。
 - Worker：按 IP + 路径做 60 秒固定窗口限流——`/api/history` 60 次、`/api/save` 20 次、`/api/delete` 10 次、`/api/backup` 5 次、`/api/verify-password` 10 次、`/api/formula` 120 次、`/api/v2/search` 与 `/api/v2/profile` 各 60 次。超出返回 `429`、`Retry-After: 60` 和 `{ "error": "请求过于频繁，请稍后再试" }`；`OPTIONS` 预检不受限。
 - 限流优先使用可选的 Cloudflare Rate Limiting 绑定 `RATE_LIMITER`（`env.RATE_LIMITER.limit({ key })`，跨实例生效）；没有配置时退回 Worker 单个 isolate 的内存计数，只能挡住同一实例上的突发请求，重启、换实例或分布式请求会绕过。要真正防滥用，请在 Cloudflare 侧再加 WAF Rate Limiting 规则。
 
@@ -216,9 +217,9 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 ### 历史记录与旧数据兼容
 
-- 历史记录读取公开，无需密码。
-- `/api/history` 只读取 `records/ea/` 和 `records/legacy/` 两个前缀，`backups/` 下的 key、`config/s-formula` 以及 `records/` 下的杂项 key 都不会被当成历史记录；`records/ea/` 下的旧格式记录（v1 HMAC key、更早的明文 key）会在这里自动迁移到 `records/ea/e/` 并删除。
-- `/api/history` 先分页 `list` 出 `records/` 下的 key，再按每批 100 个 key 批量读取，最后返回记录数组；批量读只算 1 次 KV 操作，因此不会随记录数线性增加读取次数。如果运行时或旧版本不支持数组批量读取，会自动回退为逐条读取。
+- 历史记录读取公开，无需密码；默认在打开页面和切换 Tab 时都不请求，点击「查询历史」后才加载。
+- `/api/history` 用**一次** `list`（前缀 `records/`）拿到全部 key，再只保留 `records/ea/` 和 `records/legacy/` 下的记录；`backups/`、`config/s-formula` 以及 `records/` 下的杂项 key 都不会被当成历史记录。`records/ea/` 下的旧格式记录（v1 HMAC key、更早的明文 key）会在这里自动迁移到 `records/ea/e/` 并删除。
+- 拿到 key 后按每批 100 个批量读取，最后返回记录数组；批量读只算 1 次 KV 操作，因此不会随记录数线性增加读取次数。如果运行时或旧版本不支持数组批量读取，会自动回退为逐条读取。
 - 支持按 S 值降序/升序、保存时间最新/最早切换；排序在前端完成，`/api/history` 按 key 的字典序返回。
 - 列表默认只渲染 50 条，向下滚动到接近底部时自动追加下一批（每批 50 条），也可以点「加载更多」；表格下方显示「已显示 X / Y 条」。排序或搜索后回到第一页。
 - 搜索框在浏览器本地过滤群内名称与玩家名（不区分大小写，输入后 220ms 生效，回车立即执行）。数值 EA ID 已加密存储且页面不持有解密密钥，因此**不支持按 EA ID 搜索**，也不需要为搜索做任何解密。
@@ -234,24 +235,24 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 - 历史表格每行左侧有多选框，表头复选框可以全选当前筛选结果；选中后点击“删除选中 (N)”。
 - 删除需要先在「历史记录」Tab 顶部的密码框输入 `ADMIN_PASSWORD` 并点击「解锁删除」；这个解锁与 02 区域的数据编辑解锁互相独立，未解锁时点击删除会提示先解锁。
-- 前端调用 `POST /api/delete`，请求头 `X-Admin-Password`，请求体 `{ "records": [{ "recordId": "..." }] }`（`key` 可选，服务端按 `recordId` 定位），一次最多 500 条；页面会按每批 100 条提交，避免选中几百条时超过服务端 32 KiB 的请求体上限。
+- 前端调用 `POST /api/delete`，请求头 `X-Admin-Password`，请求体 `{ "records": [{ "recordId": "...", "key": "records/ea/e/..." }] }`；`key` 来自 `/api/history` 或保存响应，一次最多 500 条。页面会按每批 100 条提交，避免选中几百条时超过服务端 32 KiB 的请求体上限。
 - 某一批删除失败时，已经成功的批次会从页面移除，剩余记录保持选中，可以直接重试。
-- 删除请求只携带 `recordId`，既不含明文 EA ID，也不需要页面重算 key；服务端按 `recordId` 定位记录。
-- Worker 收到 `recordId` 后按记录内容匹配并删除；如果请求里带了 `key`（旧页面或无 EA ID 的记录），则先校验 key 前缀再直接 `kv.delete(key)`，key 不存在时回退到按 `recordId` 查找删除。
+- 页面优先携带 `key`（密文形式的 KV key，不是解密密钥，也不含明文 EA ID）：服务端直接按 key 删除，不需要 `list` 全表；只有旧页面或没有 `key` 的旧记录才回退到按 `recordId` 查找，这时才会 `list` 一次。key 合法但记录已不存在时按“已删除”处理，也不回退。
+- Worker 收到带 `key` 的记录时先校验 key 前缀，再 `kv.delete(key)`；没有 key 或 key 读取失败时回退按 `recordId` 查找删除。
 - 删除成功返回 `{ "status": "success", "deleted": N, "deletedIds": [...] }`；密码错误返回 `401`，未配置 `ADMIN_PASSWORD` 返回 `503`。
 - KV 删除也是最终一致性；页面会先在本地移除已删除记录，避免刷新后短时间内重新出现。
 
 ### 写入延迟（最终一致性）
 
 - Cloudflare KV 是最终一致性存储：写入通常在发起写入的 Cloudflare 位置立即可见，但其他位置最多可能需要约 **60 秒**（或更久）才能看到；对“不存在的 key”的负缓存也会造成同样的延迟。
-- 因此保存成功后立刻请求 `/api/history`，列表可能暂时不包含新记录；页面会先用 `/api/save` 返回的 `record` 插入表格，刷新历史时也会保留刚保存的这条，避免看起来像保存失败。
+- 保存成功后不再自动请求 `/api/history`：页面直接用 `/api/save` 返回的 `record` 更新本地列表。需要最新列表时点击「查询历史 / 刷新历史」，此时会合并本次会话保存但 KV 列表暂未返回的记录，避免看起来像保存失败。
 - 全局公式同样存放在 KV：管理员保存后，其他 Cloudflare 边缘位置的访客可能需要刷新或等待最多约 60 秒才能读到新公式。
 - 如果多端同时操作，或要求保存后立刻强一致地读到最新列表，KV 不适合；需要改用 Cloudflare **D1** 或 **Durable Objects**。
 
 ### 后台数据汇总（backup.json）
 
 - `backup.json` 是根 key 下的**只读汇总**，目的是"随时能在一个文件里看到当前全部数据"：页面不读取、不显示，也不参与 `/api/history`（它不在 `records/` 下，不会被当成记录）。
-- 每次 `POST /api/save`、`POST /api/delete` 成功后重建一次：列出 `records/ea/` 和 `records/legacy/` 的全部 key，批量读出后整体覆盖写入。Worker 有 `ctx.waitUntil` 时在响应返回后异步执行，不拖慢保存/删除。
+- 每次 `POST /api/save`、`POST /api/delete` 成功后都会排队重建：同一个 isolate 内串行执行，避免较早启动的全量快照较晚写入、覆盖更新的快照；不同 isolate 仍受 KV 最终一致性影响。每次重建用一次 `list`（前缀 `records/`）加批量读取，再整体覆盖写入。Worker 有 `ctx.waitUntil` 时在响应返回后异步执行，不拖慢保存/删除。
 - 结构（`records` 按保存时间倒序，`key` 是记录在 KV 里的原始 key）：
 
   ```json
@@ -277,7 +278,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 - 汇总里的 EA ID 仍是密文，不会因为多了这个文件而出现明文；损坏的单条记录会被跳过，不影响其他记录。
 - 需要手动校准（例如刚部署、迁移后还没触发保存/删除，或用控制台手改过数据）时，调用 `POST /api/backup` 并带上 `ADMIN_PASSWORD`，会立即重建并返回 `count` / `updatedAt`。
-- 成本：每次重建 = 1 次分页 `list` + 每 100 条 1 次批量读 + 1 次覆盖写。记录数很大时需要留意这个额外开销；如果规模继续增长，可以改成只由管理员手动触发。
+- 成本：每次重建 = 1 次 `list` + 每 100 条 1 次批量读 + 1 次覆盖写；保存/删除越频繁，这部分 `list` 次数越高。记录数很大或写操作很频繁时，可以改成只由管理员手动触发，或改为定时任务。
 - 它是"汇总"而不是"版本备份"：只保留最新一份，不存历史版本，也绕不开 KV 的最终一致性。
 
 ### 备份
@@ -342,6 +343,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
   "updated": true,
   "message": "该 EA ID 的记录已更新",
   "record": {
+    "key": "records/ea/e/f13c2335...",
     "recordId": "8f4c2a6e-...",
     "matchedName": "PlayerName",
     "eaIdCipher": "0f1e2d...",
@@ -354,8 +356,8 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 }
 ```
 
-- `record` 是刚保存的加密记录。页面会先用它更新表格，避免 KV 最终一致性导致刚保存看不到；随后再用 `/api/history` 校准。
-- 新增记录时 `updated` 为 `false`，`message` 为 `记录保存成功`；`count` 是当前 `records/` 下的记录总数。
+- `record` 是刚保存的加密记录，并带上它在 KV 里的 `key`（密文 key）。页面会先用它更新本地列表，删除时也能直接按 key 删除；历史记录只在点击「查询历史 / 刷新历史」时重新拉取，拉取时会合并本次会话保存的记录，避免 KV 最终一致性导致刚保存看不到。
+- 新增记录时 `updated` 为 `false`，`message` 为 `记录保存成功`；`count` 从现有 `backup.json` 的 `count` 估算（新记录 +1，更新已有 EA ID 不变），不再为统计它额外 `list` 一次。备份缺失或并发写入时 `count` 可能为 `null` 或短暂不精确，`backup.json` 重建后以文件里的 `count` 为准。
 
 ## 6. 历史记录字段
 
@@ -384,6 +386,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - `eaIdCipher` 是 AES-256-GCM 密文的十六进制表示；`eaIdSalt`（16 字节）和 `eaIdIv`（12 字节）同样是十六进制。
 - `eaIdEncVersion` 当前为 `2`，用于区分旧格式和以后升级加密方案。
 - 记录中不再保存明文 `eaId`；KV key `records/ea/e/<密文>` 由同一套方案确定性加密 EA ID 得到，不含明文，同一 EA ID 始终对应同一个 key，因此仍可用于定位和更新。
+- `/api/history` 和保存响应里的记录会额外带 `key`（该记录的 KV key，密文形式），页面删除时用它直接定位记录，不必再 `list` 全表；`key` 不是记录内的持久字段，`backup.json` 里也有同样的 `key`。
 - `kills` 保存的是**真人击杀数**（对应 Tracker 的 `overview.dividedKills.human`），不是含 AI 击杀的总击杀数；字段名为了兼容旧数据没有改动。
 - `kpm`、`kd` 同样是真人对手口径，由页面按接口原值四舍五入到两位小数后提交。
 
@@ -397,7 +400,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - 旧版本留下的 `backups/` 可能包含明文 EA ID，建议清理；当前版本不再写备份。
 - `/api/history` 公开可读；接口 CORS 为 `*`。
 - KV 是最终一致性存储，多人几乎同时保存同一条记录时仍可能出现读-改-写覆盖竞争；当前方案适合低频记录，不是强事务数据库。
-- 每次保存主要产生 1 次按加密 key 读取 + 1 次写入，最后用 1 次 `list` 统计总数；如果发现旧格式 key，会额外读取/删除旧 key。保存和删除成功后还会异步重建 `backup.json`，额外产生 1 次 `list` + 每 100 条 1 次批量读 + 1 次写。`/api/history` 需要 1 次分页 `list` + 每 100 条记录 1 次批量读取；批量读按 1 次操作计算。
+- 每次保存主要产生 1 次按加密 key 读取 + 1 次写入 + 1 次读取 `backup.json` 估算 `count`，并排队重建一次 `backup.json`（1 次 `list` + 每 100 条 1 次批量读 + 1 次写）；如果发现旧格式 key，会额外读取/删除旧 key。删除带 `key` 时每条 1 次读取 + 1 次删除，并同样排队重建一次 `backup.json`；key 已不存在时也不再回退，只有旧页面或没有 `key` 的旧记录才回退全量查找。`/api/history` 需要 1 次 `list`（前缀 `records/`）+ 每 100 条记录 1 次批量读取；批量读按 1 次操作计算。
 - KV key 长度随 EA ID 长度变化（`(EA ID 字节数 + 16) × 2` 个十六进制字符），远小于 KV 的 512 字节 key 上限；玩家名称、群内名称仍没有长度限制。保存接口只校验 `s` 为非负数值，不会按全局公式重算；公式配置本身由 `/api/formula` 校验（四项齐全、权重 0–100、基准值大于 0）。
 - 全局公式对所有人可读，但写入需要 `ADMIN_PASSWORD`；普通访客只能使用管理员保存的公式，不能修改。
 - BF6 Tracker 可能调整 API 或限制来自 Cloudflare 的请求；请求上游发生异常时 Worker 返回 `502`，上游的非 2xx 状态会原样透传。
@@ -428,8 +431,8 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 | 表格里的「EA ID」列显示的是玩家名称 | 表头沿用旧名，数值 EA ID 已加密存储、不再展示。 |
 | 换了 `EA_CRYPTO_SECRET` 后历史记录读不出来 | 旧记录由旧密钥加密，无法用新密钥解密；页面也不再持有密钥，无法协助迁移。换密钥前请先决定旧数据如何处理。 |
 | 空 KV 首次插入或同 EA ID 更新出现 `backups/` | 当前版本任何保存都不会写 backup；如果出现，说明部署的是旧版 Worker。旧版初始版本每次保存都会写 `backups/<时间戳>.json`，请重新部署当前 `worker.js` 并清理旧 key。 |
-| KV 里有记录但历史为空 | 确认 Worker 是当前版本；`/api/history` 只读取 `records/ea/` 和 `records/legacy/`，旧 `history.json` 和旧的 `records/ea/<EA ID>` key 会在首次访问时自动迁移。 |
-| KV 里没有 `backup.json` 或内容不更新 | 该文件只在保存/删除成功后重建；刚部署、只改过数据或迁移后还没触发写操作时，调用一次 `POST /api/backup`（带 `X-Admin-Password`）即可生成/校准。它是后台汇总，页面不显示它，也不影响历史列表。 |
+| KV 里有记录但历史为空 | 确认 Worker 是当前版本；`/api/history` 只保留 `records/ea/` 和 `records/legacy/` 下的记录，旧 `history.json` 和旧的 `records/ea/<EA ID>` key 会在首次访问时自动迁移。 |
+| KV 里没有 `backup.json` 或内容不更新 | 该文件在每次保存/删除后排队重建；刚部署、只改过数据或迁移后还没触发写操作时，调用一次 `POST /api/backup`（带 `X-Admin-Password`）即可生成/校准。它是后台汇总，页面不显示它，也不影响历史列表。 |
 | KV 里同时有 `records/ea/e/<密文>`、`records/ea/h/<64 位十六进制>` 和旧的 `records/ea/<EA ID>` | 正常迁移中间状态；读取历史或下次保存会保留时间较新的一条并删除旧 key。 |
 | `413`，提示请求内容过大 | 保存请求体超过 64 KiB，检查是否提交了多余字段。 |
 | 保存成功但历史列表暂时没有新记录 | Cloudflare KV 是最终一致性存储，其他位置最多约 60 秒后才看到；页面已用保存响应先显示这条记录。需要强一致请改用 D1 或 Durable Objects。 |

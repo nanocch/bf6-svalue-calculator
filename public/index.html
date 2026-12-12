@@ -228,9 +228,9 @@ main.wide{max-width:1240px}
     <div class="history-tools">
       <button type="button" class="secondary" id="sortSBtn">S 值排序：降序 ↓</button>
       <button type="button" class="secondary" id="sortTimeBtn">保存时间：最新优先 ↓</button>
-      <button type="button" class="secondary" id="refreshHistoryBtn">↻ 刷新历史</button>
+      <button type="button" class="secondary" id="refreshHistoryBtn">查询历史</button>
       <button type="button" class="secondary danger" id="deleteSelectedBtn" disabled>删除选中 (0)</button>
-      <span class="hint" id="historyCount">共 0 条记录</span>
+      <span class="hint" id="historyCount">尚未加载</span>
     </div>
     <div id="historyStatus"></div>
     <div class="table-wrap">
@@ -240,7 +240,7 @@ main.wide{max-width:1240px}
               <th class="col-group">群内名称</th><th class="col-ea">EA ID</th><th class="th-s">S 值</th><th>平台</th>
               <th>KPM</th><th>K/D</th><th>真人击杀</th><th>等级</th><th>保存时间</th>
           </tr></thead>
-          <tbody><tr><td colspan="10" style="text-align:center;color:var(--muted)">暂无记录</td></tr></tbody>
+          <tbody><tr><td colspan="10" style="text-align:center;color:var(--muted)">尚未加载历史记录，点击「查询历史」加载</td></tr></tbody>
       </table>
     </div>
     <div class="history-more" id="historyMore" hidden>
@@ -275,6 +275,10 @@ let editPassword = '';
 let historyRecords = [];
 let selectedRecordIds = new Set();
 const deletedRecordIds = new Set();
+// 历史记录按需加载：打开页面和切换 Tab 都不请求，只有点击「查询历史」才拉取。
+let historyLoaded = false;
+// 本页保存过的记录（服务端返回的版本）；KV 列表有延迟时用它补上刚保存的记录。
+const sessionSavedRecords = new Map();
 // 当前筛选 + 排序后的记录，以及已经渲染到表格里的条数（前端滚动分页）。
 let historyView = [];
 let historyRendered = 0;
@@ -839,6 +843,14 @@ let refreshButtonEpoch = 0;
 // 追加渲染串行化，避免滚动和“加载更多”同时触发时重复插入同一批记录。
 let historyAppendChain = Promise.resolve();
 
+// 未加载时按钮是「查询历史」，加载成功后变成「刷新历史」。
+function setHistoryLoadButton(busy = false) {
+  const btn = el('refreshHistoryBtn');
+  if (!btn) return;
+  if (busy) btn.textContent = historyLoaded ? '刷新中...' : '查询中...';
+  else btn.textContent = historyLoaded ? '↻ 刷新历史' : '查询历史';
+}
+
 function updateHistorySelectionUI() {
   const viewIds = historyView.map(row => row.recordId).filter(Boolean);
   const selectedInView = viewIds.filter(id =>
@@ -871,6 +883,12 @@ function syncRowCheckboxes() {
 }
 
 function updateHistoryCounts() {
+  if (!historyLoaded) {
+    el('tabHistoryCount').textContent = '–';
+    el('historyCount').textContent = '尚未加载';
+    return;
+  }
+
   const total = historyRecords.length;
   el('tabHistoryCount').textContent = total;
   el('historyCount').textContent = historySearchQuery.trim()
@@ -980,6 +998,17 @@ async function renderHistory() {
   const tbody = document.querySelector('#historyTable tbody');
   const query = historySearchQuery.trim().toLowerCase();
 
+  // 未加载时不要把空数组渲染成“暂无记录”，否则会被误读成云端没有记录。
+  if (!historyLoaded) {
+    historyView = [];
+    historyRendered = 0;
+    updateHistoryCounts();
+    updateHistorySelectionUI();
+    tbody.replaceChildren(createEmptyHistoryRow('尚未加载历史记录，点击「查询历史」加载'));
+    updateHistoryMoreUI();
+    return;
+  }
+
   let records = historyRecords;
 
   if (query) {
@@ -1064,66 +1093,72 @@ function upsertHistoryRecord(record) {
   else historyRecords.push(record);
 }
 
-async function loadHistory(preserveRecord) {
-    const refreshBtn = el('refreshHistoryBtn');
-    const buttonEpoch = ++refreshButtonEpoch;
-    if (refreshBtn) {
-        refreshBtn.disabled = true;
-        refreshBtn.textContent = '刷新中...';
+// KV 列表有最终一致性：保存后马上刷新，可能还看不到刚写入的记录。
+// 用本页保存时服务端返回的记录补齐，避免刚保存的条目“消失”。
+function mergeSessionSavedRecords(records) {
+  const merged = records.slice();
+
+  for (const saved of sessionSavedRecords.values()) {
+    if (!saved?.recordId || deletedRecordIds.has(saved.recordId)) continue;
+
+    const index = merged.findIndex(row => row.recordId === saved.recordId);
+
+    if (index < 0) {
+      merged.push(saved);
+    } else if (
+      new Date(saved.timestamp || 0).getTime() >
+      new Date(merged[index].timestamp || 0).getTime()
+    ) {
+      merged[index] = saved;
     }
-    try {
-        const res = await fetch(`${API_BASE}/api/history`, { cache: 'no-store' });
-        if (!res.ok) throw new Error(requestErrorMessage(res.status, '历史记录请求失败'));
-        const data = await res.json();
-        historyRecords = Array.isArray(data) ? data : [];
-        historyRecords = historyRecords.filter(
-          row => !deletedRecordIds.has(row.recordId)
-        );
+  }
 
-        // 记录可能在别处被删除，清理已不存在的选中项。
-        const availableIds = new Set(
-          historyRecords.map(row => row.recordId).filter(Boolean)
-        );
-        for (const id of [...selectedRecordIds]) {
-          if (!availableIds.has(id)) selectedRecordIds.delete(id);
-        }
+  return merged;
+}
 
-        // KV 最终一致性：刚保存的记录可能还没出现在 list 里，先保留本地这份。
-        if (preserveRecord?.recordId) {
-          const index = historyRecords.findIndex(item =>
-            item.recordId === preserveRecord.recordId
-          );
+// 只由「查询历史 / 刷新历史」按钮触发；打开页面和切换 Tab 不会请求 `/api/history`。
+async function loadHistory() {
+  const refreshBtn = el('refreshHistoryBtn');
+  const buttonEpoch = ++refreshButtonEpoch;
+  refreshBtn.disabled = true;
+  setHistoryLoadButton(true);
 
-          if (index < 0) {
-            historyRecords = [...historyRecords, preserveRecord];
-          } else if (
-            new Date(preserveRecord.timestamp || 0).getTime() >
-            new Date(historyRecords[index].timestamp || 0).getTime()
-          ) {
-            historyRecords = [...historyRecords];
-            historyRecords[index] = preserveRecord;
-          }
-        }
+  try {
+    const res = await fetch(`${API_BASE}/api/history`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(requestErrorMessage(res.status, '历史记录请求失败'));
+    const data = await res.json();
+    historyRecords = Array.isArray(data) ? data : [];
+    historyRecords = historyRecords.filter(
+      row => !deletedRecordIds.has(row.recordId)
+    );
+    historyRecords = mergeSessionSavedRecords(historyRecords);
+    historyLoaded = true;
 
-        await renderHistory();
-    } catch(e) {
-        console.error('读取历史失败', e);
-        const message = '历史记录读取失败：' + e.message;
-        setHistoryStatus(message, 'error');
-        // 首次加载失败时用户还在查询 Tab，需要在那里也能看到提示。
-        if (activeTab !== TAB_HISTORY) setStatus(message, 'error');
-    } finally {
-        if (refreshBtn) {
-            refreshBtn.textContent = '↻ 刷新历史';
-            // 冷却结束前保持禁用，避免刷新刚完成就再次连点。
-            const wait = Math.max(0, (actionCooldowns.get('refreshHistory') || 0) - Date.now());
-            const enable = () => {
-                if (buttonEpoch === refreshButtonEpoch) refreshBtn.disabled = false;
-            };
-            if (wait > 0) setTimeout(enable, wait);
-            else enable();
-        }
+    // 记录可能在别处被删除，清理已不存在的选中项。
+    const availableIds = new Set(
+      historyRecords.map(row => row.recordId).filter(Boolean)
+    );
+    for (const id of [...selectedRecordIds]) {
+      if (!availableIds.has(id)) selectedRecordIds.delete(id);
     }
+
+    await renderHistory();
+  } catch (e) {
+    console.error('读取历史失败', e);
+    const message = '历史记录读取失败：' + e.message;
+    setHistoryStatus(message, 'error');
+    // 请求期间切回查询 Tab 时，错误提示不能只写进隐藏的历史面板。
+    if (activeTab !== TAB_HISTORY) setStatus(message, 'error');
+  } finally {
+    if (buttonEpoch === refreshButtonEpoch) setHistoryLoadButton(false);
+    // 冷却结束前保持禁用，避免刷新刚完成就再次连点。
+    const wait = Math.max(0, (actionCooldowns.get('refreshHistory') || 0) - Date.now());
+    const enable = () => {
+      if (buttonEpoch === refreshButtonEpoch) refreshBtn.disabled = false;
+    };
+    if (wait > 0) setTimeout(enable, wait);
+    else enable();
+  }
 }
 
 async function deleteSelectedRecords() {
@@ -1146,9 +1181,13 @@ async function deleteSelectedRecords() {
   btn.disabled = true;
 
   try {
-    // 页面不再持有解密密钥，也就不再重算 KV key：
-    // 只传 recordId，由服务端按 recordId 定位记录并删除。
-    const items = ids.map(recordId => ({ recordId }));
+    // 历史接口会返回记录在 KV 里的 key（密文 key，不是解密密钥）：
+    // 带上 key 后服务端可以直接删除，不必再 list 全部记录。
+    const recordById = new Map(historyRecords.map(row => [row.recordId, row]));
+    const items = ids.map(recordId => {
+      const record = recordById.get(recordId);
+      return record?.key ? { recordId, key: record.key } : { recordId };
+    });
 
     // 服务端单次请求体上限 32KiB，按 100 条一批提交，避免全选几百条时 413。
     const removed = new Set();
@@ -1341,12 +1380,21 @@ el('saveBtn').addEventListener('click', async () => {
         const result = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(result.error || `保存失败 (${res.status})`);
 
-        // 先用保存响应里的记录更新页面，避免 KV 最终一致性导致刚保存看不到。
+        // 保存响应里已经有服务端记录，直接更新本地列表即可；
+        // 历史记录不在保存后自动请求，等用户点击「查询历史 / 刷新历史」再拉取。
         upsertHistoryRecord(result.record);
-        await renderHistory();
+        if (result.record?.recordId) {
+            sessionSavedRecords.set(result.record.recordId, result.record);
+        }
+        if (historyLoaded) await renderHistory();
+        else updateHistoryCounts();
 
-        setStatus('保存成功！历史记录已更新。', 'success');
-        await loadHistory(result.record);
+        setStatus(
+            historyLoaded
+                ? '保存成功！历史记录已更新。'
+                : '保存成功！切换到「历史记录」后点击「查询历史」即可查看。',
+            'success'
+        );
     } catch(e) { setStatus('保存失败：' + e.message, 'error'); }
     finally { el('saveBtn').disabled = false; }
 });
@@ -1383,7 +1431,7 @@ el('search').addEventListener('click', async () => {
   }
 });
 
-// 手动刷新历史记录：2 秒冷却，冷却期间按钮保持禁用。
+// 手动查询 / 刷新历史记录：唯一会请求 `/api/history` 的入口，2 秒冷却。
 el('refreshHistoryBtn').addEventListener('click', () => {
   if (!takeActionSlot('refreshHistory')) return;
   loadHistory();
@@ -1456,7 +1504,8 @@ initTabs();
 initFormula();
 // 数据编辑和公式自定义初始都处于锁定状态。
 setEditLocked(true);
-loadHistory();
+// 历史记录不在打开页面时请求：只渲染「尚未加载」，等用户点击「查询历史」再加载。
+renderHistory();
 calc();
 // 云端公式是全站统一来源；读取成功后会覆盖本机缓存并重算。
 loadFormulaFromServer();

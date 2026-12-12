@@ -595,13 +595,15 @@ async function listKeys(kv, prefix) {
 }
 
 // 只列出真正属于历史记录的两个前缀，避免把其他 key 当成记录。
+// 两个前缀都在 records/ 下，一次 list 前缀 records/ 即可拿到全部 key；
+// 比分别 list 两个前缀少一半 list 次数。
 async function listRecordNames(kv) {
-  const [eaNames, legacyNames] = await Promise.all([
-    listKeys(kv, EA_RECORD_PREFIX),
-    listKeys(kv, LEGACY_RECORD_PREFIX)
-  ]);
+  const names = await listKeys(kv, RECORD_PREFIX);
 
-  return [...eaNames, ...legacyNames];
+  return names.filter(name =>
+    name.startsWith(EA_RECORD_PREFIX) ||
+    name.startsWith(LEGACY_RECORD_PREFIX)
+  );
 }
 
 // 批量读取；运行时不支持数组 get 时回退到逐条读取。
@@ -778,7 +780,8 @@ async function listRecords(kv) {
           await kv.put(name, JSON.stringify(record));
         }
 
-        records.push(record);
+        // 返回 key（密文形式的 KV key），页面删除时可直接按 key 删除，不用再 list 全表。
+        records.push({ ...record, key: name });
         continue;
       }
 
@@ -788,7 +791,7 @@ async function listRecords(kv) {
 
       if (!eaId) {
         // 没有 EA ID 的旧记录没有可迁移的目标 key，保持原样。
-        records.push(record);
+        records.push({ ...record, key: name });
         continue;
       }
 
@@ -798,7 +801,7 @@ async function listRecords(kv) {
       if (targetKey === name) {
         // key 巧合相同（理论上不会）时只重写记录内容。
         await kv.put(name, JSON.stringify(stored));
-        records.push(stored);
+        records.push({ ...stored, key: name });
         continue;
       }
 
@@ -825,8 +828,8 @@ async function listRecords(kv) {
       );
       await kv.delete(name);
 
-      migratedTargets.set(targetKey, chosen);
-      records.push(chosen);
+      migratedTargets.set(targetKey, { ...chosen, key: targetKey });
+      records.push({ ...chosen, key: targetKey });
     }
   }
 
@@ -907,7 +910,7 @@ function isDeletableRecordKey(key) {
   );
 }
 
-// 有 key 时直接删除；key 不存在或没传时回退到按 recordId 查找。
+// 优先按 key 直接删除；没有 key 或 key 读取失败时才回退按 recordId 查找（会 list 一次）。
 async function deleteRecords(kv, items) {
   const deletedIds = new Set();
   const fallbackIds = new Set();
@@ -917,16 +920,21 @@ async function deleteRecords(kv, items) {
     const key = String(item.key || "").trim();
 
     if (key && isDeletableRecordKey(key)) {
-      let exists = null;
+      let exists;
 
       try {
         exists = await kv.get(key);
       } catch {
-        exists = null;
+        // 读取失败才回退到按 recordId 查找。
+        exists = undefined;
       }
 
       if (exists != null) {
         await kv.delete(key);
+      }
+
+      // key 合法但已不存在时按“已删除”处理，不再全量 list。
+      if (exists !== undefined) {
         if (recordId) deletedIds.add(recordId);
         continue;
       }
@@ -1000,16 +1008,28 @@ async function refreshBackup(kv) {
   return snapshot;
 }
 
+// 同一 Worker isolate 内串行刷新备份，避免并发保存/删除时较早启动的全量快照
+// 较晚写入 backup.json，覆盖更新的快照。不同 isolate 之间仍受 KV 最终一致性影响。
+const backupRefreshQueues = new WeakMap();
+
 // 保存/删除后刷新汇总：有 ctx 时交给 waitUntil，不拖慢响应；
-// 本地测试或没有 ctx 的环境直接等待，保证数据落盘。
+// 本地测试或没有 ctx 的环境直接等待，保证任务完成。
 async function queueBackupRefresh(env, ctx) {
-  const task = refreshBackup(env.BF6_HISTORY).catch(error => {
-    console.error(
-      "backup.json 刷新失败",
-      errorDetail(error)
-    );
-    return null;
-  });
+  const kv = env.BF6_HISTORY;
+  const previous = backupRefreshQueues.get(kv) || Promise.resolve();
+
+  const task = previous
+    .catch(() => null)
+    .then(() => refreshBackup(kv))
+    .catch(error => {
+      console.error(
+        "backup.json 刷新失败",
+        errorDetail(error)
+      );
+      return null;
+    });
+
+  backupRefreshQueues.set(kv, task);
 
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(task);
@@ -1500,19 +1520,26 @@ async function handleSave(request, env, ctx) {
       }
     }
 
-    // 保存后重建后台汇总，失败不影响保存结果。
-    await queueBackupRefresh(env, ctx);
-
-    // 统计总数只用于响应展示，失败不影响保存结果。
+    // count 从现有 backup.json 估算，避免保存后再执行一次 KV.list()。
+    // 新 EA ID +1；更新已有 EA ID 不变。并发写入时 count 可能短暂不精确，
+    // 但 backup.json 会按队列重建，最终以重建结果为准。
     let count = null;
 
     try {
-      count = (
-        await listRecordNames(env.BF6_HISTORY)
-      ).length;
+      const previousBackup = await env.BF6_HISTORY.get(
+        BACKUP_KEY,
+        "json"
+      );
+
+      if (Number.isFinite(Number(previousBackup?.count))) {
+        count = Number(previousBackup.count) + (existing ? 0 : 1);
+      }
     } catch {
       count = null;
     }
+
+    // 保存后排队重建后台汇总，失败不影响保存结果。
+    await queueBackupRefresh(env, ctx);
 
     return jsonResponse({
       status: "success",
@@ -1521,8 +1548,8 @@ async function handleSave(request, env, ctx) {
       message: existing
         ? "该 EA ID 的记录已更新"
         : "记录保存成功",
-      // 返回加密后的记录，页面可先插入表格，避免 KV 最终一致性导致刚保存看不到。
-      record: storedRecord
+      // 返回加密后的记录和 KV key：页面可先插入表格，删除时也能直接按 key 删。
+      record: { ...storedRecord, key }
     });
   } catch (error) {
     return jsonResponse({
