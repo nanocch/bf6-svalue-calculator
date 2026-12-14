@@ -299,17 +299,17 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 - `wrangler.toml` 的 `[triggers]` 注册 `crons = ["0,8,16,24,32,40,48 19 * * *"]`：UTC 19 点 = 北京时间凌晨 03:00，从 03:00 起每 8 分钟一批、共 7 批。改 cron 表达式要重新 `npx wrangler deploy` 才生效。
 - 每次触发按「最久没刷新」挑一批 `records/ea/e/` 记录：用 `EA_CRYPTO_SECRET` 解出 EA ID → 请求一次 Tracker 的 `/v2/profile` → 按前端同一口径取 `kpm`、`kd`、`kills`、`level`，有变化就更新并重算 `s`；`recordId`、`groupName`、`matchedName`、`timestamp` 都不动。
-- 「谁最旧」直接读**读路径快照** `backup.json`（1 次 `get`，里面已经是全部记录，每条都带它在 KV 里的 `key` 和加密后的 EA ID），按记录里的 `statsUpdatedAt`（没有就用 `timestamp`）升序排序，取最旧的 8 条。不用 `list`，也不用逐条读记录。
+- 「谁最旧」直接读**读路径快照** `backup.json`（1 次 `get`，里面已经是全部记录，每条都带它在 KV 里的 `key` 和加密后的 EA ID），按记录里的 `timestamp`（保存时间 = 最近一次更新时间）升序排序，取最旧的 8 条。不用 `list`，也不用逐条读记录。
 - 每批 8 条（`REFRESH_MAX_PER_RUN`），7 批共 56 个名额，**50 条记录当天凌晨就能全部刷一遍**；记录更多时按「最旧优先」往后排，例如 120 条约 3 天轮完。想让每条更勤就加 cron 时段，而不是调大单次条数。
-- 写回时把 `statsUpdatedAt` 顺延，它同时是下一轮的排序依据：先刷「保存/刷新时间最早」的那批，刷完它们就排到队列末尾，第二天自然轮到下一批。即使数值没变也会写回一次（其余字段原样），否则它第二天还是最旧的，会把队列卡住。
+- 写回时把 `timestamp` 顺延成当前时间（刷新即更新保存时间）：它同时是下一轮的排序依据，刷完这批就排到队列末尾，历史页它们也会挪到最前。即使数值没变也会写回一次（其余字段原样），否则它第二天还是最旧的，会把队列卡住。
 - 数值有变化时更新 `kpm`/`kd`/`kills`/`level`（记录里有 `rank` 时同步）和 `s`，并让 `metadata.t` 跟着变（快照重建才看得见这次修改）；`timestamp` 保持原值，所以历史排序不会因为自动刷新而变化。
 - `s` 优先用记录自带的 `formula` 快照重算（与保存时同一套公式）；记录没有 `formula`（默认公式保存的）时用当前全局公式。
 - 数值口径与页面「查询并填入」完全一致：KPM / K/D 取 `skillScopes.warfare.skillComponents` 的真人数据（缺失才回退 `stats.all.overview`），击杀数取 `stats.warfare.overview.dividedKills.human`，等级取 `profile.playerProfiles[0].playerCard.rank`（和 `/v2/rank` 的 `rank.career.rank` 同值，75 / 156 / 187 实测一致，所以不需要再请求 `/v2/rank`；响应里没有这个字段时沿用记录里的旧值）。KPM / K/D / 击杀任意一项缺失就整条跳过，不会把好数据覆盖成残缺值。
 - 同一记录在 `REFRESH_MIN_INTERVAL_MINUTES`（默认 300 分钟）内不会被重复刷新，防止 Cron 重试或重复投递时白跑。
-- 页面手动保存一条记录时，记录会重写并带上新的 `timestamp`，没有 `statsUpdatedAt`，排序时按 `timestamp` 算成「刚更新过」——刚查到的新数据不会被定时任务马上再刷一遍。
+- 页面手动保存和定时刷新都写同一个 `timestamp`：谁最后更新谁排前面，5 小时内也不会被定时任务重复刷。
 - 一轮成功的日志形如 `[refresh] 完成 {"processed":8,"updated":2,...}`，在 Workers Logs 里按 `[refresh]` 搜索；单条失败只计入 `failed`，不影响同一轮的其它记录（失败的记录不会被写回，下一轮还会先被挑到）。
 - 配额：一轮 = 1 次读 `backup.json` + 每条（1 次 Tracker 请求 + 1 次写回）+ 1 次读公式，外加（有写回时的）1 次快照重建（1 次 `list` + 1 次读旧快照 + 重读改动条数 + 1 次写）。8 条约 30 次 subrequest，免费计划上限 50 次/请求，所以单次最多约 14 条；**一次刷 50 条在免费计划上跑不了**（50 × 3 ≈ 150 次）。付费计划（单次 10,000 次）想要一次 50 条，把 cron 改成 `["0 19 * * *"]`、`REFRESH_MAX_PER_RUN` 改成 `"50"` 即可。
-- 手动补跑：页面上**没有按钮**，只提供接口 `POST /api/refresh`（请求头 `X-Admin-Password`），参数 `?limit=N`、`?force=1`（忽略最小间隔）、`?dry=1`（只返回差异，不写记录）。日常还是靠定时任务轮转；想确认效果看 Workers Logs 里的 `[refresh]` 日志，或 `npx wrangler tail` 盯一次凌晨 3 点的执行。
+- 手动补跑：页面上**没有按钮**，只提供接口 `POST /api/refresh`（请求头 `X-Admin-Password`），参数 `?limit=N`、`?force=1`（忽略 5 小时冷却）、`?dry=1`（只返回差异，不写记录）。手动默认和定时任务一样受 5 小时冷却约束。日常还是靠定时任务轮转；想确认效果看 Workers Logs 里的 `[refresh]` 日志，或 `npx wrangler tail` 盯一次凌晨 3 点的执行。
 
 ## 5. 接口
 
@@ -335,7 +335,7 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 - `/api/save` 请求体上限为 64 KiB，超过返回 `413`；JSON 无效或字段校验失败返回 `400`；KV 写入失败返回 `500`。
 - `/api/delete` 请求体 `{ "records": [{ "recordId": "..." }] }`（`key` 可选，也兼容旧的 `{ "recordIds": [...] }`），请求头 `X-Admin-Password`；成功返回 `{ "status": "success", "deleted": 2, "deletedIds": ["..."] }`。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，没有选择记录 `400`，超过 500 条 `400`，请求体超过 32 KiB `413`。
 - `/api/backup`：`POST`，请求头 `X-Admin-Password`，无请求体。默认按 metadata 版本做增量重建，成功返回 `{ "status": "success", "key": "backup.json", "full": false, "count": 12, "updatedAt": "..." }`；带 `?full=1` 时强制全量重读（`full: true`），用于手工改过 KV 之后校准。密码错误 `401`，未配置 `ADMIN_PASSWORD` `503`，写入失败 `500`，`GET` 等其他方法返回 `405`。
-- `/api/refresh`：`POST`，请求头 `X-Admin-Password`，页面不提供按钮。和 Cron Trigger 走同一段逻辑：读一次 `backup.json` 快照 → 按 `statsUpdatedAt` 取最旧的一批 → 查 Tracker → 写回。返回 `{ "status": "success", "processed": 8, "updated": 2, "unchanged": 6, "skipped": 0, "failed": 0, "total": 57, "maxPerRun": 8, "dryRun": false, "records": [...] }`。`?limit=N` 改本轮条数（仍受 `REFRESH_HARD_MAX_PER_RUN` 限制），`?force=1` 忽略最小间隔，`?dry=1` 只算差异、不写记录（快照本身缺失时会先重建一次 `backup.json`，那是读模型、不是数据）。密码错误 `401`，未配置 `ADMIN_PASSWORD` 或 `EA_CRYPTO_SECRET` `503`，`GET` 等其他方法返回 `405`。
+- `/api/refresh`：`POST`，请求头 `X-Admin-Password`，页面不提供按钮。和 Cron Trigger 走同一段逻辑：读一次 `backup.json` 快照 → 按 `timestamp` 取最旧的一批 → 查 Tracker → 写回。返回 `{ "status": "success", "processed": 8, "updated": 2, "unchanged": 6, "skipped": 0, "failed": 0, "total": 57, "maxPerRun": 8, "dryRun": false, "records": [...] }`。`?limit=N` 改本轮条数（仍受 `REFRESH_HARD_MAX_PER_RUN` 限制），`?force=1` 忽略 5 小时冷却，`?dry=1` 只算差异、不写记录（快照本身缺失时会先重建一次 `backup.json`，那是读模型、不是数据）。默认与定时任务一样遵守冷却。密码错误 `401`，未配置 `ADMIN_PASSWORD` 或 `EA_CRYPTO_SECRET` `503`，`GET` 等其他方法返回 `405`。
 - `/api/history` 返回的每条记录包含 `eaIdCipher`、`eaIdSalt`、`eaIdIv`、`eaIdEncVersion`，不包含明文 `eaId`；页面不解密，只用记录里的明文字段（玩家名称、群内名称、各项数值）渲染表格。
 - `POST /api/save` 请求体中的 `eaId` 会通过 HTTPS 传给 Worker，Worker 收到后立即加密再写入 KV。
 

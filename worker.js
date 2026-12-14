@@ -741,19 +741,11 @@ function recordTime(record) {
   return Number.isFinite(time) ? time : 0;
 }
 
-// 记录版本 = 保存时间戳，定时刷新后取「保存时间」和「数据刷新时间」里较晚的那个。
+// 记录版本 = 保存时间戳（定时刷新会把它更新成刷新时间）。
 // 写入时放进 KV metadata，list 时随 key 一起返回，
 // 重建快照就只需要重读「版本变了」的记录，不必每次读全表。
 function recordVersion(record) {
-  const candidates = [record?.timestamp, record?.statsUpdatedAt]
-    .map(value => Date.parse(String(value || "")))
-    .filter(time => Number.isFinite(time));
-
-  if (!candidates.length) {
-    return String(record?.timestamp || "");
-  }
-
-  return new Date(Math.max(...candidates)).toISOString();
+  return String(record?.timestamp || "");
 }
 
 // 同一记录在同一毫秒内被重复保存时把时间戳顺延 1ms：
@@ -1438,37 +1430,26 @@ async function fetchTrackerJson(path) {
   return await response.json();
 }
 
-// 刷新时间戳要严格大于旧的版本，否则 metadata.t 不变，快照重建发现不了这次更新。
-function nextStatsTimestamp(previousTimestamp) {
-  const now = Date.now();
-  const previous = Date.parse(String(previousTimestamp || ""));
-  const next = Number.isFinite(previous) && previous >= now
-    ? previous + 1
-    : now;
-
-  return new Date(next).toISOString();
-}
-
 async function refreshOneRecord(kv, record, formula, options) {
   const name = record.key;
   const matchedName = String(record.matchedName || "").trim();
 
-  // 最近一次成功刷新的时间就存在记录里（statsUpdatedAt），不再依赖 KV metadata。
-  const lastRefreshed = Date.parse(String(record.statsUpdatedAt || ""));
+  // 最近一次保存/刷新的时间就是 timestamp。
+  const lastRefreshed = Date.parse(String(record.timestamp || ""));
 
   if (
     !options.force &&
     Number.isFinite(lastRefreshed) &&
     Date.now() - lastRefreshed < options.minIntervalMs
   ) {
-    return { key: name, status: "skipped", reason: "recent" };
+    return { key: name, status: "skipped", reason: "recent", matchedName };
   }
 
   // 记录来自 backup.json 快照，EA ID 是密文，用主密钥解回明文。
   const eaId = await eaOpen(record);
 
   if (!eaId) {
-    return { key: name, status: "skipped", reason: "no-ea-id" };
+    return { key: name, status: "skipped", reason: "no-ea-id", matchedName };
   }
 
   let profile;
@@ -1525,11 +1506,12 @@ async function refreshOneRecord(kv, record, formula, options) {
   // 写回用快照里的记录（去掉快照额外附加的 key 字段）。
   const body = { ...record };
   delete body.key;
+  // 旧版本留下的字段，已不再使用（时间统一看 timestamp）。
+  delete body.statsUpdatedAt;
 
-  // statsUpdatedAt 顺延到严格大于旧版本，否则 metadata.t 不变，快照重建发现不了这次写入。
-  const stampedAt = nextStatsTimestamp(
-    record.statsUpdatedAt || record.timestamp
-  );
+  // 刷新 = 记录最近一次更新时间：timestamp 顺延到严格大于旧版本，
+  // 这样它在「最旧优先」队列里排到最后，历史页也按这个时间排序。
+  const stampedAt = nextRecordTimestamp(record.timestamp);
 
   // 重算 S 值：等级用这次查到的，没查到就用记录里原来的。
   const scoreValues = {
@@ -1537,7 +1519,7 @@ async function refreshOneRecord(kv, record, formula, options) {
     level: Number(stats.level ?? record.level ?? record.rank ?? 0)
   };
 
-  // 数值没变也要写回一次：statsUpdatedAt 前移后它才会排到队列末尾，
+  // 数值没变也要写回一次：timestamp 前移后它才会排到队列末尾，
   // 否则它每天都是「最旧的」，会把后面的记录卡住。
   const next = changed.length
     ? {
@@ -1547,9 +1529,9 @@ async function refreshOneRecord(kv, record, formula, options) {
           normalizeFormulaPayload(record.formula) || formula,
           scoreValues
         ),
-        statsUpdatedAt: stampedAt
+        timestamp: stampedAt
       }
-    : { ...body, statsUpdatedAt: stampedAt };
+    : { ...body, timestamp: stampedAt };
 
   await kv.put(name, JSON.stringify(next), {
     metadata: { t: recordVersion(next) }
@@ -1564,12 +1546,9 @@ async function refreshOneRecord(kv, record, formula, options) {
   };
 }
 
-// 记录上次刷新的时间：statsUpdatedAt（定时任务写回）优先，没有就用保存时间。
-// 排序完全基于记录内容，不再依赖 KV metadata。
+// 排序用的时间就是记录的保存/最近更新时间。
 function recordRefreshStamp(record) {
-  const time = Date.parse(
-    String(record.statsUpdatedAt || record.timestamp || "")
-  );
+  const time = Date.parse(String(record.timestamp || ""));
 
   return Number.isFinite(time) ? time : 0;
 }
@@ -1676,7 +1655,7 @@ async function refreshRecords(env, options = {}) {
   }
 
   const updated = count("updated");
-  // 数值没变也会写回一次（顺延 statsUpdatedAt），所以 updated + unchanged 就是写回条数。
+  // 数值没变也会写回一次（顺延 timestamp），所以 updated + unchanged 就是写回条数。
   const written = updated + count("unchanged");
   const summary = {
     processed: results.length,
@@ -1695,7 +1674,7 @@ async function refreshRecords(env, options = {}) {
   };
 
   // 只要写回过（哪怕数值没变）就重建 backup.json，
-  // 否则快照里的 statsUpdatedAt 还是旧的，下一轮会重复挑中同一批。
+  // 否则快照里的 timestamp 还是旧的，下一轮会重复挑中同一批。
   if (written && !options.dryRun) {
     try {
       await refreshBackup(kv);
@@ -2017,8 +1996,9 @@ async function handleBackup(request, env) {
 }
 
 // 管理员手动刷新：页面不提供按钮，只留接口，方便临时补跑一次。
-// ?limit=N 本轮条数（默认用 REFRESH_MAX_PER_RUN）；?force=1 忽略最小间隔；?dry=1 只看差异不写。
-// 和 Cron 走完全相同的逻辑，跑完同样会重建 backup.json。
+// 默认和 Cron 一样遵守 5 小时冷却（?force=1 可强制忽略，明确要刷就刷）。
+// ?limit=N 本轮条数（默认用 REFRESH_MAX_PER_RUN）；?dry=1 只看差异不写。
+// 和 Cron 走同一段逻辑，跑完同样会重建 backup.json。
 async function handleRefresh(request, env) {
   if (request.method !== "POST") {
     return methodNotAllowed();
@@ -2197,7 +2177,7 @@ async function handleSave(request, env, ctx) {
 
     // 写入记录。metadata 里的 t 是版本（保存时间戳）：
     // 重建快照时 list 能直接看到它，只重读版本变了的记录。
-    // 刷新名单按记录里的 statsUpdatedAt / timestamp 排，不依赖 metadata。
+    // 刷新名单按记录里的 timestamp 排，不依赖 metadata。
     await env.BF6_HISTORY.put(
       key,
       JSON.stringify(storedRecord),
