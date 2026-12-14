@@ -72,19 +72,26 @@ binding = "ASSETS"
 # ---------------------------------------------------------------------------
 # 定时刷新玩家数据
 #
-# 每次读一次 backup.json 快照，按 statsUpdatedAt 取最旧的 8 条，解出 EA ID 后
-# 查 /v2/profile，更新 kpm / kd / kills / level（在 playerProfiles[0].playerCard.rank）
-# 和 s。
+# 每次读一次 backup.json 快照，按 timestamp（保存/最近更新时间）取最旧的 25 条，
+# 解出 EA ID 后查 /v2/profile，更新 kpm / kd / kills / level（在
+# playerProfiles[0].playerCard.rank）和 s。
 #
-# 时间用 UTC：19:00 = 北京时间次日凌晨 03:00，每 8 分钟一批、共 7 批（56 个名额），
-# 50 条记录当天刷完一遍。免费计划单次 subrequest 上限 50、一条记录 2 次（1 次 Tracker + 1 次写），
-# 所以一次跑 50 条不行；付费计划可改成 ["0 19 * * *"] 并把下面改成 "50"。
+# 时间用 UTC：
+#   19:00 = 北京时间次日 03:00
+#   07:00 = 北京时间 15:00
+# 每次最多 25 条，一天两次共 50 条，50 条记录正好一天轮完一遍。
+#
+# 额度（免费计划，按次）：外部 subrequest 50 次（一条记录 1 次 Tracker 请求），
+# 内部服务（KV 等）1,000 次操作；KV 操作不算在那 50 次里。
+# 25 条一轮：外部 25/50、内部约 55/1,000，余量充足。
 [triggers]
-crons = ["0,8,16,24,32,40,48 19 * * *"]
+crons = ["0 19 * * *", "0 7 * * *"]
 
-# REFRESH_MAX_PER_RUN：一轮最多查几条，默认 8（8 条约 30 次 subrequest）。
+# REFRESH_MAX_PER_RUN：一轮最多查几条，默认 25。
+# REFRESH_MIN_INTERVAL_MINUTES：同一记录在这段时间内不重复刷新。
 [vars]
-REFRESH_MAX_PER_RUN = "8"
+REFRESH_MAX_PER_RUN = "25"
+REFRESH_MIN_INTERVAL_MINUTES = "300"
 
 
 # 自定义域（可选）：本仓库是公开模板，默认不绑定任何域名。

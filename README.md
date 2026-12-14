@@ -2,7 +2,7 @@
 
 基于 **单 Cloudflare Worker + Static Assets + KV** 的 BF6 玩家数据查询与 S 值计算工具：`public/index.html` 是前端，`worker.js` 是后端，两者部署在同一个 Worker、同一个域名下；历史记录和 S 值公式都保存在 KV 中。页面分为「玩家查询与计算」和「历史记录」两个 Tab；数据编辑与公式配置共用同一个管理员解锁，删除历史是另一个独立的密码解锁。
 
-本版包含群内名称、管理密码编辑锁、全局 S 值公式、按 **EA ID 的确定性密文分键** 保存、必填数据校验，以及按 S 值和保存时间排序。每条历史记录单独存放在 `records/ea/e/<密文>`，不再是明文 EA ID key，也不再把所有记录塞进一个会无限增长的 `history.json`；记录中的 EA ID 与 KV key 使用**同一套** HKDF-SHA256 + AES-256-GCM 方案（v2），主密钥只保存在 Worker Secret 里，页面只接收密文、不做解密，KV key、KV 记录和 `/api/history` 都不包含明文 EA ID。玩家名称统一为 `matchedName`。S 值公式保存在 `config/s-formula`，管理员保存后所有访客统一使用。另外通过 Cron Trigger 每天凌晨 3 点（北京时间）起分批挑「最久没更新」的记录，按 EA ID 重新查一遍 BF6 Tracker，只更新 KPM、K/D、真人击杀、等级和 S 值，具体见「定时刷新玩家数据」。
+本版包含群内名称、管理密码编辑锁、全局 S 值公式、按 **EA ID 的确定性密文分键** 保存、必填数据校验，以及按 S 值和保存时间排序。每条历史记录单独存放在 `records/ea/e/<密文>`，不再是明文 EA ID key，也不再把所有记录塞进一个会无限增长的 `history.json`；记录中的 EA ID 与 KV key 使用**同一套** HKDF-SHA256 + AES-256-GCM 方案（v2），主密钥只保存在 Worker Secret 里，页面只接收密文、不做解密，KV key、KV 记录和 `/api/history` 都不包含明文 EA ID。玩家名称统一为 `matchedName`。S 值公式保存在 `config/s-formula`，管理员保存后所有访客统一使用。另外通过 Cron Trigger 每天北京时间 03:00 和 15:00 各刷新一批「最久没更新」的记录（每次最多 25 条），按 EA ID 重新查一遍 BF6 Tracker，只更新 KPM、K/D、真人击杀、等级和 S 值，具体见「定时刷新玩家数据」。
 
 ## 文件用途
 
@@ -297,19 +297,19 @@ Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓�
 
 ### 定时刷新玩家数据（Cron Trigger）
 
-- `wrangler.toml` 的 `[triggers]` 注册 `crons = ["0,8,16,24,32,40,48 19 * * *"]`：UTC 19 点 = 北京时间凌晨 03:00，从 03:00 起每 8 分钟一批、共 7 批。改 cron 表达式要重新 `npx wrangler deploy` 才生效。
+- `wrangler.toml` 的 `[triggers]` 注册 `crons = ["0 19 * * *", "0 7 * * *"]`：UTC 19 点 = 北京时间次日 03:00，UTC 7 点 = 北京时间 15:00，每天两次。改 cron 表达式要重新 `npx wrangler deploy` 才生效。
 - 每次触发按「最久没刷新」挑一批 `records/ea/e/` 记录：用 `EA_CRYPTO_SECRET` 解出 EA ID → 请求一次 Tracker 的 `/v2/profile` → 按前端同一口径取 `kpm`、`kd`、`kills`、`level`，有变化就更新并重算 `s`；`recordId`、`groupName`、`matchedName`、`timestamp` 都不动。
-- 「谁最旧」直接读**读路径快照** `backup.json`（1 次 `get`，里面已经是全部记录，每条都带它在 KV 里的 `key` 和加密后的 EA ID），按记录里的 `timestamp`（保存时间 = 最近一次更新时间）升序排序，取最旧的 8 条。不用 `list`，也不用逐条读记录。
-- 每批 8 条（`REFRESH_MAX_PER_RUN`），7 批共 56 个名额，**50 条记录当天凌晨就能全部刷一遍**；记录更多时按「最旧优先」往后排，例如 120 条约 3 天轮完。想让每条更勤就加 cron 时段，而不是调大单次条数。
+- 「谁最旧」直接读**读路径快照** `backup.json`（1 次 `get`，里面已经是全部记录，每条都带它在 KV 里的 `key` 和加密后的 EA ID），按记录里的 `timestamp`（保存时间 = 最近一次更新时间）升序排序，取最旧的 25 条。不用 `list`，也不用逐条读记录。
+- 每次 25 条（`REFRESH_MAX_PER_RUN`），一天两次共 50 个名额，**50 条记录当天就能全部刷一遍**；记录更多时按「最旧优先」往后排，例如 120 条约 3 天轮完。想让每条更勤就多排 cron 时段。
 - 写回时把 `timestamp` 顺延成当前时间（刷新即更新保存时间）：它同时是下一轮的排序依据，刷完这批就排到队列末尾，历史页它们也会挪到最前。即使数值没变也会写回一次（其余字段原样），否则它第二天还是最旧的，会把队列卡住。
-- 数值有变化时更新 `kpm`/`kd`/`kills`/`level`（记录里有 `rank` 时同步）和 `s`，并让 `metadata.t` 跟着变（快照重建才看得见这次修改）；`timestamp` 保持原值，所以历史排序不会因为自动刷新而变化。
+- 数值有变化时更新 `kpm`/`kd`/`kills`/`level`（记录里有 `rank` 时同步）和 `s`；`metadata.t` 跟着 `timestamp` 一起变，快照重建才看得见这次修改。
 - `s` 优先用记录自带的 `formula` 快照重算（与保存时同一套公式）；记录没有 `formula`（默认公式保存的）时用当前全局公式。
 - 数值口径与页面「查询并填入」完全一致：KPM / K/D 取 `skillScopes.warfare.skillComponents` 的真人数据（缺失才回退 `stats.all.overview`），击杀数取 `stats.warfare.overview.dividedKills.human`，等级取 `profile.playerProfiles[0].playerCard.rank`（和 `/v2/rank` 的 `rank.career.rank` 同值，75 / 156 / 187 实测一致，所以不需要再请求 `/v2/rank`；响应里没有这个字段时沿用记录里的旧值）。KPM / K/D / 击杀任意一项缺失就整条跳过，不会把好数据覆盖成残缺值。
 - 同一记录在 `REFRESH_MIN_INTERVAL_MINUTES`（默认 300 分钟）内不会被重复刷新，防止 Cron 重试或重复投递时白跑。
 - 页面手动保存和定时刷新都写同一个 `timestamp`：谁最后更新谁排前面，5 小时内也不会被定时任务重复刷。
-- 一轮成功的日志形如 `[refresh] 完成 {"processed":8,"updated":2,...}`，在 Workers Logs 里按 `[refresh]` 搜索；单条失败只计入 `failed`，不影响同一轮的其它记录（失败的记录不会被写回，下一轮还会先被挑到）。
-- 配额：一轮 = 1 次读 `backup.json` + 每条（1 次 Tracker 请求 + 1 次写回）+ 1 次读公式，外加（有写回时的）1 次快照重建（1 次 `list` + 1 次读旧快照 + 重读改动条数 + 1 次写）。8 条约 30 次 subrequest，免费计划上限 50 次/请求，所以单次最多约 14 条；**一次刷 50 条在免费计划上跑不了**（50 × 3 ≈ 150 次）。付费计划（单次 10,000 次）想要一次 50 条，把 cron 改成 `["0 19 * * *"]`、`REFRESH_MAX_PER_RUN` 改成 `"50"` 即可。
-- 手动补跑：页面上**没有按钮**，只提供接口 `POST /api/refresh`（请求头 `X-Admin-Password`），参数 `?limit=N`、`?force=1`（忽略 5 小时冷却）、`?dry=1`（只返回差异，不写记录）。手动默认和定时任务一样受 5 小时冷却约束。日常还是靠定时任务轮转；想确认效果看 Workers Logs 里的 `[refresh]` 日志，或 `npx wrangler tail` 盯一次凌晨 3 点的执行。
+- 一轮成功的日志形如 `[refresh] 完成 {"processed":25,"updated":2,...}`，在 Workers Logs 里按 `[refresh]` 搜索；单条失败只计入 `failed`，不影响同一轮的其它记录（失败的记录不会被写回，下一轮还会先被挑到）。
+- 配额（免费计划，按调用）：外部 subrequest 最多 50 次（Tracker 请求，一条记录 1 次）；内部服务（KV / R2 / D1）最多 1,000 次操作——**KV 操作属于内部服务，不算在那 50 次里**（见 Workers Limits / KV Limits）。一轮 25 条：外部 25/50；内部 = 读快照 1 + 读公式 1 + 写回 25 + 快照重建（1 次 `list` + 读旧快照 + 重读改动 ≤25 + 1 次写）≈ 55/1,000。KV 免费每日 100,000 读 / 1,000 写 / 1,000 list，一天两次远低于上限；CPU 免费 10ms/次，25 条约 2–3ms 也够用。
+- 手动补跑：页面上**没有按钮**，只提供接口 `POST /api/refresh`（请求头 `X-Admin-Password`），参数 `?limit=N`、`?force=1`（忽略 5 小时冷却）、`?dry=1`（只返回差异，不写记录）。手动默认和定时任务一样受 5 小时冷却约束。日常还是靠定时任务轮转；想确认效果看 Workers Logs 里的 `[refresh]` 日志，或 `npx wrangler tail` 盯一次 03:00 / 15:00 的执行。
 
 ## 5. 接口
 

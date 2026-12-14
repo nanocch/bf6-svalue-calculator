@@ -47,9 +47,10 @@ const MAX_FORMULA_BODY_BYTES = 8 * 1024;
 
 // ===== 定时刷新玩家数据 =====
 // 每次读一次 backup.json 快照，挑「最久没刷新」的一批记录，查 /v2/profile 更新数值与 S 值。
-// 默认每次 8 条：免费计划单次调用 50 次 subrequest，8 条约 30 次；cron 见 wrangler.toml。
+// 默认每次 25 条：免费计划单次 50 次外部 subrequest（1 条记录 1 次 Tracker），
+// KV 走内部服务额度（1,000 次/次），不占那 50；25 条余量充足。cron 见 wrangler.toml。
 const TRACKER_PROFILE_PATH = "/v2/profile";
-const REFRESH_DEFAULT_MAX_PER_RUN = 8;
+const REFRESH_DEFAULT_MAX_PER_RUN = 25;
 // 上限保护：再大也只处理这么多，避免一次调用把配额打穿。
 const REFRESH_HARD_MAX_PER_RUN = 100;
 // 同一条记录在这段时间内不重复刷新（防止 Cron 重试 / 手动补跑时白跑）。
@@ -1555,7 +1556,7 @@ function recordRefreshStamp(record) {
 
 // 刷新一批记录：总是挑「最久没更新过」的一批，
 // 所以按最旧 → 最新轮着刷，不会卡在某几条上。
-// 入口有两个：Cron Trigger（凌晨 3 点起分批）和管理员接口 POST /api/refresh（页面不放按钮）。
+// 入口有两个：Cron Trigger（每天 03:00 / 15:00 各一批）和管理员接口 POST /api/refresh（页面不放按钮）。
 async function refreshRecords(env, options = {}) {
   const kv = env && env.BF6_HISTORY;
 
