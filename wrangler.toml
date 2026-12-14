@@ -16,7 +16,7 @@
 # 注意：name 要与已有 Worker 同名；改了名字会新建一个 Worker，访问域名随之变化。
 
 # wrangler.toml
-name = "bf6-svalue-calculator"
+name = "bf6-svalue-calculator-demo"
 main = "worker.js"
 
 
@@ -59,7 +59,7 @@ enabled = false
 [[kv_namespaces]]
 binding = "BF6_HISTORY"
 #id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
-id = "4f81a05892d446e485ce091a5b6e54f9"
+id = "10a40f91c9f344ffb636c81ee18397b8"
 
 # 前端静态资源：public/index.html 随 Worker 一起部署，绑定名 ASSETS，
 # worker.js 入口用 env.ASSETS.fetch(request) 兜底返回。
