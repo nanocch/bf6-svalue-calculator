@@ -155,9 +155,21 @@ npx wrangler deploy
 - 首次重建会给还没有 `metadata` 的旧记录补写版本（每条 1 次写，一次性）。比如 100 条记录就是 100 次写，仍在每日 1,000 次写额度内；之后每次保存只重读变动的那 1 条。
 - 从旧架构（Pages 页面 + 另一个 Worker 接口）迁移时：确认新 Worker 绑定的是**同一个 KV**；验证新版可用后再删旧 Pages 项目和旧 Worker。访问域名以新 Worker 为准。
 
-### 可选：GitHub 自动部署
+### 可选：GitHub 自动部署（单 Worker + dev 预览）
 
-Workers & Pages → 你的 Worker → Settings → Builds → 连接 GitHub 仓库；Build command 留空，Deploy command 填 `npx wrangler deploy`。之后每次 push 自动发布页面和接口。
+只使用一个 Worker `bf6-svalue-calculator`：Workers & Pages → 该 Worker → Settings → Builds → 连接 GitHub 仓库，Production branch 填 `main`，Build command 留空，Deploy command 填 `npx wrangler deploy`，并启用 Preview Builds（Worker Previews，Preview command 使用默认的 `npx wrangler preview`）。之后：
+
+- 推送 `main`：正式部署，使用顶层 `[[kv_namespaces]]` 指向的生产 KV。
+- 推送 `dev` 或其他非 `main` 分支：生成该 Worker 的预览，使用 `[[previews.kv_namespaces]]` 指向的 dev KV，不影响生产。
+- 预览不继承生产 Secret，需要在 **Settings → Variables and Secrets → Previews Base** 单独配置 `ADMIN_PASSWORD` 和 `EA_CRYPTO_SECRET`，或执行：
+
+```powershell
+npx wrangler preview base-config secret put ADMIN_PASSWORD
+npx wrangler preview base-config secret put EA_CRYPTO_SECRET
+```
+
+- 不要再为 `dev` 建单独的 Worker。如果之前有 `bf6-s-calculator-d` 的 Git 构建，先在它的 **Settings → Builds** 断开 Git，再删除该 Worker，避免留下孤立触发器。
+- 合并到 `main` 时把 `[[previews.kv_namespaces]]` 配置一起带过去（或单独提交到 `main`），否则以后从 `main` 新开的分支没有预览 KV 配置。
 
 管理密码只保存在 Worker Secret 中，不写入 `public/index.html`。页面解锁后密码只在当前页面内存中暂存；刷新页面或重新锁定后需要重新输入。数据编辑与公式保存共用 02 区的解锁密码，删除历史是另一个独立的解锁入口。
 
