@@ -1665,6 +1665,16 @@ async function refreshRecords(env, options = {}) {
   const count = status =>
     results.filter(result => result.status === status).length;
 
+  // 跳过原因分项统计：recent = 5 小时内刚刷过；no-ea-id = 解不出 EA ID（多半是主密钥不匹配）。
+  const skipReasons = {};
+
+  for (const result of results) {
+    if (result.status !== "skipped") continue;
+
+    const reason = result.reason || "unknown";
+    skipReasons[reason] = (skipReasons[reason] || 0) + 1;
+  }
+
   const updated = count("updated");
   // 数值没变也会写回一次（顺延 statsUpdatedAt），所以 updated + unchanged 就是写回条数。
   const written = updated + count("unchanged");
@@ -1677,8 +1687,10 @@ async function refreshRecords(env, options = {}) {
     total: candidates.length,
     maxPerRun,
     dryRun: Boolean(options.dryRun),
+    skipReasons,
+    // 手动排查时能看到每条的结果（含 skipped 的原因）。
     records: results.filter(result =>
-      ["updated", "changed", "failed"].includes(result.status)
+      ["updated", "changed", "failed", "skipped"].includes(result.status)
     )
   };
 
