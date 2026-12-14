@@ -69,6 +69,23 @@ id = "4f81a05892d446e485ce091a5b6e54f9"
 directory = "./public"
 binding = "ASSETS"
 
+# ---------------------------------------------------------------------------
+# 定时刷新玩家数据
+#
+# 每次读一次 backup.json 快照，按 statsUpdatedAt 取最旧的 8 条，解出 EA ID 后
+# 查 /v2/profile，更新 kpm / kd / kills / level（在 playerProfiles[0].playerCard.rank）
+# 和 s。
+#
+# 时间用 UTC：19:00 = 北京时间次日凌晨 03:00，每 8 分钟一批、共 7 批（56 个名额），
+# 50 条记录当天刷完一遍。免费计划单次 subrequest 上限 50、一条记录 2 次（1 次 Tracker + 1 次写），
+# 所以一次跑 50 条不行；付费计划可改成 ["0 19 * * *"] 并把下面改成 "50"。
+[triggers]
+crons = ["0,8,16,24,32,40,48 19 * * *"]
+
+# REFRESH_MAX_PER_RUN：一轮最多查几条，默认 8（8 条约 30 次 subrequest）。
+[vars]
+REFRESH_MAX_PER_RUN = "8"
+
 
 # 自定义域（可选）：本仓库是公开模板，默认不绑定任何域名。
 # 用自己的域名时，把 pattern 换成实际域名并取消注释；custom_domain = true 会自动签发证书。

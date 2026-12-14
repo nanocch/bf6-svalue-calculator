@@ -10,11 +10,16 @@
  *   KV namespace: BF6_HISTORY
  *   Static assets: ASSETS（wrangler.toml 的 [assets]）
  *   Secret: ADMIN_PASSWORD
+ *   Secret: EA_CRYPTO_SECRET（EA ID 与 KV key 的加密主密钥）
  *   Optional: RATE_LIMITER（跨实例限流；未配置时退回单 isolate 内存计数）
  *
  * 历史记录按 EA ID 的确定性密文分键存储：records/ea/e/<密文>。
- * 记录内的 EA ID 与 KV key 使用同一套 HKDF + AES-256-GCM 方案，页面用同一套代码解密。
+ * 记录内的 EA ID 与 KV key 使用同一套 HKDF + AES-256-GCM 方案；
+ * 解密只发生在 Worker 里（保存、定时刷新、迁移），页面只拿密文、不解密。
  * 无 EA ID 的旧记录迁移到 records/legacy/<recordId>。
+ *
+ * Cron Trigger（wrangler.toml 的 [triggers]）调用 scheduled()：
+ * 每轮挑「最久没更新」的一批记录，重新查 Tracker，只更新数值与 S 值。
  */
 
 // ===== 配置 =====
@@ -39,6 +44,17 @@ const MAX_SAVE_BODY_BYTES = 64 * 1024;
 const MAX_DELETE_BODY_BYTES = 32 * 1024;
 const MAX_DELETE_IDS = 500;
 const MAX_FORMULA_BODY_BYTES = 8 * 1024;
+
+// ===== 定时刷新玩家数据 =====
+// 每次读一次 backup.json 快照，挑「最久没刷新」的一批记录，查 /v2/profile 更新数值与 S 值。
+// 默认每次 8 条：免费计划单次调用 50 次 subrequest，8 条约 30 次；cron 见 wrangler.toml。
+const TRACKER_PROFILE_PATH = "/v2/profile";
+const REFRESH_DEFAULT_MAX_PER_RUN = 8;
+// 上限保护：再大也只处理这么多，避免一次调用把配额打穿。
+const REFRESH_HARD_MAX_PER_RUN = 100;
+// 同一条记录在这段时间内不重复刷新（防止 Cron 重试 / 手动补跑时白跑）。
+const REFRESH_DEFAULT_MIN_INTERVAL_MINUTES = 300;
+const REFRESH_FETCH_TIMEOUT_MS = 10000;
 
 // S 值公式存放在 config/ 前缀下，不会被 /api/history 当成记录读取。
 // 必须与 index.html 中的 DEFAULT_FORMULA 保持一致。
@@ -100,6 +116,7 @@ const RATE_LIMITS = {
   "/api/save": { limit: 20, windowMs: 60 * 1000 },
   "/api/delete": { limit: 10, windowMs: 60 * 1000 },
   "/api/backup": { limit: 5, windowMs: 60 * 1000 },
+  "/api/refresh": { limit: 3, windowMs: 60 * 1000 },
   "/api/verify-password": { limit: 10, windowMs: 60 * 1000 },
   "/api/formula": { limit: 120, windowMs: 60 * 1000 },
   "/api/v2/search": { limit: 60, windowMs: 60 * 1000 },
@@ -724,10 +741,19 @@ function recordTime(record) {
   return Number.isFinite(time) ? time : 0;
 }
 
-// 记录版本 = 保存时间戳。写入时放进 KV metadata，list 时随 key 一起返回，
+// 记录版本 = 保存时间戳，定时刷新后取「保存时间」和「数据刷新时间」里较晚的那个。
+// 写入时放进 KV metadata，list 时随 key 一起返回，
 // 重建快照就只需要重读「版本变了」的记录，不必每次读全表。
 function recordVersion(record) {
-  return String(record?.timestamp || "");
+  const candidates = [record?.timestamp, record?.statsUpdatedAt]
+    .map(value => Date.parse(String(value || "")))
+    .filter(time => Number.isFinite(time));
+
+  if (!candidates.length) {
+    return String(record?.timestamp || "");
+  }
+
+  return new Date(Math.max(...candidates)).toISOString();
 }
 
 // 同一记录在同一毫秒内被重复保存时把时间戳顺延 1ms：
@@ -1286,6 +1312,390 @@ async function proxyTracker(url) {
   }
 }
 
+// ===== 定时刷新玩家数据 =====
+
+function refreshMaxPerRun(env) {
+  const value = Number(env && env.REFRESH_MAX_PER_RUN);
+
+  if (!Number.isFinite(value) || value < 1) {
+    return REFRESH_DEFAULT_MAX_PER_RUN;
+  }
+
+  return Math.min(REFRESH_HARD_MAX_PER_RUN, Math.floor(value));
+}
+
+function refreshMinIntervalMs(env) {
+  const minutes = Number(env && env.REFRESH_MIN_INTERVAL_MINUTES);
+  const safe = Number.isFinite(minutes) && minutes >= 0
+    ? minutes
+    : REFRESH_DEFAULT_MIN_INTERVAL_MINUTES;
+
+  return safe * 60 * 1000;
+}
+
+function readFiniteNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+
+  const number = Number(value);
+
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+// 等级在 profile 响应里就有：profile.playerProfiles[0].playerCard.rank，
+// 它和 /v2/rank 的 rank.career.rank 是同一个值（75 / 156 / 187 实测一致），
+// 所以不需要额外请求一次 /v2/rank。页面是从搜索结果拿 rank，这里用同一来源的等价字段。
+function levelFromProfile(profile) {
+  const list = profile?.profile?.playerProfiles;
+
+  if (!Array.isArray(list)) return null;
+
+  for (const player of list) {
+    const level =
+      readFiniteNumber(player?.playerCard?.rank) ??
+      readFiniteNumber(player?.rank);
+
+    if (level !== null) return Math.round(level);
+  }
+
+  return null;
+}
+
+// 与前端 fillFromProfile 保持同一口径：KPM / K/D 优先用真人数据，
+// 击杀数取「真人击杀」（dividedKills.human）。
+// KPM / K/D / 击杀任一缺失就整条不更新，避免把好数据覆盖成残缺值。
+function statsFromProfile(profile) {
+  const overview = profile?.stats?.all?.overview || {};
+  const warfareOverview = profile?.stats?.warfare?.overview || {};
+  const skillComponents =
+    profile?.skillScopes?.warfare?.skillComponents || {};
+
+  const kpm = readFiniteNumber(
+    skillComponents.humanKillsPerMinute ?? overview.killsPerMinute
+  );
+  const kd = readFiniteNumber(
+    skillComponents.humanKillDeath ?? overview.killDeath
+  );
+  const kills = readFiniteNumber(
+    warfareOverview.dividedKills?.human ??
+      overview.dividedKills?.human
+  );
+  const level = levelFromProfile(profile);
+
+  if ([kpm, kd, kills].some(value => value === null)) {
+    return null;
+  }
+
+  const stats = {
+    // 前端保存时是 toFixed(2)，这里保持一致，避免刷新后小数位变长。
+    kpm: Number(kpm.toFixed(2)),
+    kd: Number(kd.toFixed(2)),
+    kills: Math.round(kills)
+  };
+
+  // profile 里没有等级时不带 level 字段：这一轮只更新前三项，等级沿用记录里的值。
+  if (level !== null) stats.level = level;
+
+  return stats;
+}
+
+// 与 index.html 的 calc() 同一个公式：Σ 权重% × 数值 / 基准值。
+function computeFormulaScore(formula, values) {
+  let total = 0;
+
+  for (const key of FORMULA_KEYS) {
+    const raw = Number(values[key]);
+    const value = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    total += (formula.weights[key] / 100) * value / formula.baselines[key];
+  }
+
+  return Number(total.toFixed(4));
+}
+
+async function readStoredFormula(kv) {
+  try {
+    const stored = await kv.get(FORMULA_KEY, "json");
+
+    return normalizeFormulaPayload(stored) || defaultFormulaPayload();
+  } catch {
+    // 公式读取失败不阻塞刷新：用默认公式，至少把数值更新掉。
+    return defaultFormulaPayload();
+  }
+}
+
+async function fetchTrackerJson(path) {
+  const response = await fetch(`${TRACKER_ORIGIN}${path}`, {
+    headers: {
+      "Accept": "application/json",
+      "User-Agent": "Mozilla/5.0 (compatible; BF6-S-Calculator/2.0)"
+    },
+    signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS)
+  });
+
+  if (!response.ok) {
+    throw new Error(`Tracker ${response.status}`);
+  }
+
+  return await response.json();
+}
+
+// 刷新时间戳要严格大于旧的版本，否则 metadata.t 不变，快照重建发现不了这次更新。
+function nextStatsTimestamp(previousTimestamp) {
+  const now = Date.now();
+  const previous = Date.parse(String(previousTimestamp || ""));
+  const next = Number.isFinite(previous) && previous >= now
+    ? previous + 1
+    : now;
+
+  return new Date(next).toISOString();
+}
+
+async function refreshOneRecord(kv, record, formula, options) {
+  const name = record.key;
+  const matchedName = String(record.matchedName || "").trim();
+
+  // 最近一次成功刷新的时间就存在记录里（statsUpdatedAt），不再依赖 KV metadata。
+  const lastRefreshed = Date.parse(String(record.statsUpdatedAt || ""));
+
+  if (
+    !options.force &&
+    Number.isFinite(lastRefreshed) &&
+    Date.now() - lastRefreshed < options.minIntervalMs
+  ) {
+    return { key: name, status: "skipped", reason: "recent" };
+  }
+
+  // 记录来自 backup.json 快照，EA ID 是密文，用主密钥解回明文。
+  const eaId = await eaOpen(record);
+
+  if (!eaId) {
+    return { key: name, status: "skipped", reason: "no-ea-id" };
+  }
+
+  let profile;
+
+  try {
+    profile = await fetchTrackerJson(
+      `${TRACKER_PROFILE_PATH}?identifier=${encodeURIComponent(eaId)}`
+    );
+  } catch (error) {
+    return {
+      key: name,
+      status: "failed",
+      matchedName,
+      reason: errorDetail(error)
+    };
+  }
+
+  const stats = statsFromProfile(profile);
+
+  if (!stats) {
+    return {
+      key: name,
+      status: "skipped",
+      matchedName,
+      reason: "incomplete-stats"
+    };
+  }
+
+  // 等级只在 profile 响应里确实带出来时才参与比较；没有就只更新前三项。
+  const changedKeys = ["kpm", "kd", "kills"];
+
+  if (stats.level !== undefined) {
+    changedKeys.push("level");
+
+    // 记录里存了 rank（保存时从搜索结果带过来的同一个等级值），就一起改，
+    // 免得同一个数字在两条字段里新旧不一致。
+    if (Object.prototype.hasOwnProperty.call(record, "rank")) {
+      stats.rank = stats.level;
+      changedKeys.push("rank");
+    }
+  }
+
+  const changed = changedKeys.filter(
+    key => Number(record[key]) !== stats[key]
+  );
+
+  // 管理员接口的 ?dry=1：只报告差异，不写 KV。
+  if (options.dryRun) {
+    return changed.length
+      ? { key: name, status: "changed", matchedName, changed, stats }
+      : { key: name, status: "unchanged", matchedName };
+  }
+
+  // 写回用快照里的记录（去掉快照额外附加的 key 字段）。
+  const body = { ...record };
+  delete body.key;
+
+  // statsUpdatedAt 顺延到严格大于旧版本，否则 metadata.t 不变，快照重建发现不了这次写入。
+  const stampedAt = nextStatsTimestamp(
+    record.statsUpdatedAt || record.timestamp
+  );
+
+  // 重算 S 值：等级用这次查到的，没查到就用记录里原来的。
+  const scoreValues = {
+    ...stats,
+    level: Number(stats.level ?? record.level ?? record.rank ?? 0)
+  };
+
+  // 数值没变也要写回一次：statsUpdatedAt 前移后它才会排到队列末尾，
+  // 否则它每天都是「最旧的」，会把后面的记录卡住。
+  const next = changed.length
+    ? {
+        ...body,
+        ...stats,
+        s: computeFormulaScore(
+          normalizeFormulaPayload(record.formula) || formula,
+          scoreValues
+        ),
+        statsUpdatedAt: stampedAt
+      }
+    : { ...body, statsUpdatedAt: stampedAt };
+
+  await kv.put(name, JSON.stringify(next), {
+    metadata: { t: recordVersion(next) }
+  });
+
+  return {
+    key: name,
+    status: changed.length ? "updated" : "unchanged",
+    matchedName,
+    changed,
+    stats
+  };
+}
+
+// 记录上次刷新的时间：statsUpdatedAt（定时任务写回）优先，没有就用保存时间。
+// 排序完全基于记录内容，不再依赖 KV metadata。
+function recordRefreshStamp(record) {
+  const time = Date.parse(
+    String(record.statsUpdatedAt || record.timestamp || "")
+  );
+
+  return Number.isFinite(time) ? time : 0;
+}
+
+// 刷新一批记录：总是挑「最久没更新过」的一批，
+// 所以按最旧 → 最新轮着刷，不会卡在某几条上。
+// 入口有两个：Cron Trigger（凌晨 3 点起分批）和管理员接口 POST /api/refresh（页面不放按钮）。
+async function refreshRecords(env, options = {}) {
+  const kv = env && env.BF6_HISTORY;
+
+  if (!kv) {
+    return { error: "KV 未绑定", processed: 0 };
+  }
+
+  if (!eaConfigure(env)) {
+    return { error: "EA_CRYPTO_SECRET 未配置，无法解密 EA ID", processed: 0 };
+  }
+
+  const requested = Number(options.limit);
+  const maxPerRun =
+    Number.isFinite(requested) && requested > 0
+      ? Math.min(REFRESH_HARD_MAX_PER_RUN, Math.floor(requested))
+      : refreshMaxPerRun(env);
+  const minIntervalMs = options.force ? 0 : refreshMinIntervalMs(env);
+
+  // 名单直接来自读路径快照 backup.json：一次 get 就拿到全部记录，
+  // 每条都带它在 KV 里的 key 和加密后的 EA ID。不用 list，也不用逐条读。
+  // 快照缺失 / 版本过旧时先重建一次再继续。
+  let snapshot = await readBackupSnapshot(kv);
+
+  if (!snapshot) {
+    try {
+      snapshot = await refreshBackup(kv);
+    } catch (error) {
+      return {
+        error: `backup.json 不可用：${errorDetail(error)}`,
+        processed: 0
+      };
+    }
+  }
+
+  const candidates = snapshot.records.filter(
+    record =>
+      record &&
+      typeof record.key === "string" &&
+      isEncryptedRecordKey(record.key)
+  );
+
+  if (!candidates.length) {
+    return {
+      processed: 0,
+      updated: 0,
+      unchanged: 0,
+      skipped: 0,
+      failed: 0,
+      total: 0,
+      records: []
+    };
+  }
+
+  const picked = candidates
+    .map(record => ({ record, stamp: recordRefreshStamp(record) }))
+    .sort(
+      (a, b) =>
+        a.stamp - b.stamp ||
+        (a.record.key < b.record.key ? -1 : a.record.key > b.record.key ? 1 : 0)
+    )
+    .slice(0, maxPerRun)
+    .map(item => item.record);
+
+  const formula = await readStoredFormula(kv);
+  const results = [];
+
+  for (const record of picked) {
+    try {
+      results.push(
+        await refreshOneRecord(kv, record, formula, {
+          force: Boolean(options.force),
+          minIntervalMs,
+          dryRun: Boolean(options.dryRun)
+        })
+      );
+    } catch (error) {
+      results.push({
+        key: record.key,
+        status: "failed",
+        matchedName: String(record.matchedName || ""),
+        reason: errorDetail(error)
+      });
+    }
+  }
+
+  const count = status =>
+    results.filter(result => result.status === status).length;
+
+  const updated = count("updated");
+  // 数值没变也会写回一次（顺延 statsUpdatedAt），所以 updated + unchanged 就是写回条数。
+  const written = updated + count("unchanged");
+  const summary = {
+    processed: results.length,
+    updated,
+    unchanged: count("unchanged"),
+    skipped: count("skipped"),
+    failed: count("failed"),
+    total: candidates.length,
+    maxPerRun,
+    dryRun: Boolean(options.dryRun),
+    records: results.filter(result =>
+      ["updated", "changed", "failed"].includes(result.status)
+    )
+  };
+
+  // 只要写回过（哪怕数值没变）就重建 backup.json，
+  // 否则快照里的 statsUpdatedAt 还是旧的，下一轮会重复挑中同一批。
+  if (written && !options.dryRun) {
+    try {
+      await refreshBackup(kv);
+    } catch (error) {
+      console.warn("[refresh] backup.json 重建失败", errorDetail(error));
+    }
+  }
+
+  return summary;
+}
+
+
 // ===== 路由处理 =====
 
 async function handleTracker(request, url) {
@@ -1594,6 +2004,52 @@ async function handleBackup(request, env) {
   }
 }
 
+// 管理员手动刷新：页面不提供按钮，只留接口，方便临时补跑一次。
+// ?limit=N 本轮条数（默认用 REFRESH_MAX_PER_RUN）；?force=1 忽略最小间隔；?dry=1 只看差异不写。
+// 和 Cron 走完全相同的逻辑，跑完同样会重建 backup.json。
+async function handleRefresh(request, env) {
+  if (request.method !== "POST") {
+    return methodNotAllowed();
+  }
+
+  const denied = adminGate(request, env);
+
+  if (denied) return denied;
+
+  const url = new URL(request.url);
+  const limit = Number(url.searchParams.get("limit"));
+
+  try {
+    const summary = await refreshRecords(env, {
+      limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      force: url.searchParams.get("force") === "1",
+      dryRun: url.searchParams.get("dry") === "1"
+    });
+
+    if (summary.error) {
+      return jsonResponse({ error: summary.error }, 503);
+    }
+
+    console.log(
+      "[refresh] 手动 " +
+      JSON.stringify({
+        processed: summary.processed,
+        updated: summary.updated,
+        skipped: summary.skipped,
+        failed: summary.failed,
+        dryRun: summary.dryRun
+      })
+    );
+
+    return jsonResponse({ status: "success", ...summary });
+  } catch (error) {
+    return jsonResponse({
+      error: "刷新失败",
+      detail: errorDetail(error)
+    }, 500);
+  }
+}
+
 async function handleSave(request, env, ctx) {
   if (request.method !== "POST") {
     return methodNotAllowed();
@@ -1729,6 +2185,7 @@ async function handleSave(request, env, ctx) {
 
     // 写入记录。metadata 里的 t 是版本（保存时间戳）：
     // 重建快照时 list 能直接看到它，只重读版本变了的记录。
+    // 刷新名单按记录里的 statsUpdatedAt / timestamp 排，不依赖 metadata。
     await env.BF6_HISTORY.put(
       key,
       JSON.stringify(storedRecord),
@@ -1811,6 +2268,34 @@ async function serveAsset(request, env) {
 }
 
 export default {
+  // Cron Trigger（wrangler.toml 的 [triggers].crons）：
+  // 定时把一批历史记录按 EA ID 重新查 Tracker 并更新数值。
+  // 只记日志，异常不往外抛（否则 Cloudflare 会把它算成失败调用）。
+  async scheduled(event, env) {
+    try {
+      const summary = await refreshRecords(env);
+
+      if (summary.error) {
+        console.error("[refresh] 跳过：", summary.error);
+        return;
+      }
+
+      console.log(
+        "[refresh] 完成 " +
+        JSON.stringify({
+          processed: summary.processed,
+          updated: summary.updated,
+          unchanged: summary.unchanged,
+          skipped: summary.skipped,
+          failed: summary.failed,
+          total: summary.total
+        })
+      );
+    } catch (error) {
+      console.error("[refresh] 失败", errorDetail(error));
+    }
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
@@ -1879,6 +2364,9 @@ export default {
 
         case "/api/backup":
           return await handleBackup(request, env);
+
+        case "/api/refresh":
+          return await handleRefresh(request, env);
 
         case "/api/save":
           return await handleSave(request, env, ctx);
