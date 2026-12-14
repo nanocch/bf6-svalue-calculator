@@ -55,11 +55,21 @@ persist = true
 enabled = false
 
 # worker.js 固定使用绑定名 BF6_HISTORY（KV namespace）。
-# id 必须换成你自己的 namespace id（Cloudflare Dashboard → Storage & databases → KV）。
+# 顶层绑定是生产环境（main）使用的 KV，不要把 dev 数据写到这里。
 [[kv_namespaces]]
 binding = "BF6_HISTORY"
 #id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 id = "4f81a05892d446e485ce091a5b6e54f9"
+
+# Worker Previews（dev / 非 main 分支）不继承顶层绑定，这里单独声明预览用的 KV，
+# 这样预览读取时不会读写生产数据。
+[[previews.kv_namespaces]]
+binding = "BF6_HISTORY"
+id = "10a40f91c9f344ffb636c81ee18397b8"
+
+# 预览的 Secret 不会继承生产；ADMIN_PASSWORD、EA_CRYPTO_SECRET
+# 需要在 Worker 的 Settings → Variables and Secrets → Previews Base 单独配置，
+# 或执行：npx wrangler preview base-config secret put <NAME>
 
 # 前端静态资源：public/index.html 随 Worker 一起部署，绑定名 ASSETS，
 # worker.js 入口用 env.ASSETS.fetch(request) 兜底返回。
