@@ -113,13 +113,18 @@
   min-width: 76px;
   padding: 3px 10px;
   border-radius: 999px;
-  background: #f0a34a1f;
-  border: 1px solid #f0a34a5c;
-  color: #f8c988;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  color: var(--muted);
   font-weight: 800;
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
+
+.s-pill[data-tier="potato"] { color: #adc2a1; }
+.s-pill[data-tier="fries"] { color: #90d5bb; }
+.s-pill[data-tier="pro"] { color: #98c8e6; }
+.s-pill[data-tier="top"] { color: #edc585; }
 
 .history-intro {
   margin-top: 0;

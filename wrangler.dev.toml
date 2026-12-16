@@ -1,0 +1,45 @@
+# 独立测试 Worker，使用 npm run deploy:dev 部署。
+name = "bf6-s-calculator-d"
+main = "worker.js"
+compatibility_date = "2026-09-01"
+upload_source_maps = true
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+# 未脱敏的查询参数可能包含 EA ID 和玩家名。
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issues]
+enabled = false
+
+[[kv_namespaces]]
+binding = "BF6_HISTORY"
+id = "251533d40edb4ac8bcb63130ad69891a"
+
+[build]
+command = "npm run build"
+watch_dir = ["public", "scripts"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
+# Cron 使用 UTC，对应北京时间每天 03:00 和 04:00。
+[triggers]
+crons = ["0 19 * * *", "0 20 * * *"]
+
+[vars]
+REFRESH_MAX_PER_RUN = "25"
+REFRESH_MIN_INTERVAL_MINUTES = "300"

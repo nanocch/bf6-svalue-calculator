@@ -1,5 +1,4 @@
 import { actionCooldowns, el, historyStatusEl, API_BASE, setStatus, setHistoryStatus, takeActionSlot, requestErrorMessage } from "./shared.js";
-import { FORMULA_KEYS, FORMULA_LABELS, formatPercent } from "./formula.js";
 import { verifyAdminPassword } from "./admin.js";
 
 let historyPassword = '';
@@ -102,6 +101,16 @@ function matchesHistoryQuery(record, query) {
     .some(value => String(value || '').toLowerCase().includes(query));
 }
 
+function scoreTier(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+  const score = Number(value);
+  if (!Number.isFinite(score)) return null;
+  if (score <= 0.5) return { key: 'potato', label: '薯薯' };
+  if (score <= 1) return { key: 'fries', label: '薯条' };
+  if (score <= 1.5) return { key: 'pro', label: 'Pro' };
+  return { key: 'top', label: '大Pro' };
+}
+
 function createHistoryRow(row) {
   const tr = document.createElement('tr');
 
@@ -155,13 +164,10 @@ function createHistoryRow(row) {
       const pill = document.createElement('span');
       pill.className = 's-pill';
       pill.textContent = String(value);
-      // 带自定义公式的记录，悬停即可看到保存时使用的权重，避免与默认口径混淆。
-      const weights = row.formula && row.formula.weights;
-      if (weights && typeof weights === 'object') {
-        pill.title = `按保存时的自定义权重计算：${FORMULA_KEYS.map(key => {
-          const weight = Number(weights[key]);
-          return `${FORMULA_LABELS[key]} ${formatPercent(Number.isFinite(weight) ? weight : 0)}`;
-        }).join(' · ')}`;
+      const tier = scoreTier(value);
+      if (tier) {
+        pill.dataset.tier = tier.key;
+        pill.title = tier.label;
       }
       td.appendChild(pill);
     } else {
