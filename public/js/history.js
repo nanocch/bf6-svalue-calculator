@@ -105,10 +105,10 @@ function scoreTier(value) {
   if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
   const score = Number(value);
   if (!Number.isFinite(score)) return null;
-  if (score <= 0.5) return { key: 'potato', label: '薯薯' };
-  if (score <= 1) return { key: 'fries', label: '薯条' };
-  if (score <= 1.5) return { key: 'pro', label: 'Pro' };
-  return { key: 'top', label: '大Pro' };
+  if (score <= 0.5) return { key: 'potato', label: '🌱 薯薯' };
+  if (score <= 1) return { key: 'fries', label: '🍟 薯条' };
+  if (score <= 1.5) return { key: 'pro', label: '💎 Pro' };
+  return { key: 'top', label: '👑 大Pro' };
 }
 
 function createHistoryRow(row) {
@@ -167,7 +167,11 @@ function createHistoryRow(row) {
       const tier = scoreTier(value);
       if (tier) {
         pill.dataset.tier = tier.key;
-        pill.title = tier.label;
+        const tooltip = document.createElement('span');
+        tooltip.className = 's-tooltip';
+        tooltip.textContent = tier.label;
+        pill.tabIndex = 0;
+        pill.appendChild(tooltip);
       }
       td.appendChild(pill);
     } else {

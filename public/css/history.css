@@ -109,6 +109,7 @@
 }
 
 .s-pill {
+  position: relative;
   display: inline-block;
   min-width: 76px;
   padding: 3px 10px;
@@ -125,6 +126,27 @@
 .s-pill[data-tier="fries"] { color: #90d5bb; }
 .s-pill[data-tier="pro"] { color: #98c8e6; }
 .s-pill[data-tier="top"] { color: #edc585; }
+
+.s-tooltip {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1;
+  padding: 5px 10px;
+  white-space: nowrap;
+  font: 600 13px/1.4 "Segoe UI Emoji", "Apple Color Emoji", system-ui, sans-serif;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 3px 10px #0004;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.s-pill:is(:hover, :focus) .s-tooltip {
+  visibility: visible;
+}
 
 .history-intro {
   margin-top: 0;
