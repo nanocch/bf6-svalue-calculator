@@ -1,0 +1,62 @@
+  <section class="card">
+    <h2>03 / S 值结果</h2>
+    <div class="formula" id="formulaText">S = 0.5 × KPM / 1.1 + 0.4 × KD / 1.7 + 0.05 × Kill / 15000 + 0.05 × Lv / 400</div>
+    <div class="formula-tools">
+      <span class="formula-state" id="formulaState">默认公式</span>
+      <button type="button" class="secondary" id="formulaToggle" aria-expanded="false" aria-controls="formulaEditor">自定义公式</button>
+    </div>
+    <div class="formula-editor" id="formulaEditor" hidden>
+      <div class="lock-panel">
+        <input id="adminPassword" type="password" placeholder="输入管理密码以解锁公式编辑" autocomplete="current-password">
+        <button type="button" class="secondary" id="unlockBtn">解锁编辑</button>
+        <button type="button" class="secondary" id="lockBtn" hidden>重新锁定</button>
+        <span class="lock-state" id="lockState" role="status">公式已锁定</span>
+      </div>
+      <div class="grid">
+        <div class="field"><label for="w-kpm">KPM 权重（%）</label><input id="w-kpm" type="number" min="0" max="100" step="0.1" inputmode="decimal"></div>
+        <div class="field"><label for="w-kd">K/D 权重（%）</label><input id="w-kd" type="number" min="0" max="100" step="0.1" inputmode="decimal"></div>
+        <div class="field"><label for="w-kills">真人击杀权重（%）</label><input id="w-kills" type="number" min="0" max="100" step="0.1" inputmode="decimal"></div>
+        <div class="field"><label for="w-level">等级权重（%）</label><input id="w-level" type="number" min="0" max="100" step="0.1" inputmode="decimal"></div>
+      </div>
+      <p class="formula-sum" id="weightSum">权重合计 100%</p>
+      <div class="formula-actions">
+        <button type="button" class="primary" id="saveFormula" disabled>保存公式</button>
+        <button type="button" class="secondary" id="normalizeWeights">归一化到 100%</button>
+        <button type="button" class="secondary" id="resetFormula">恢复默认公式</button>
+      </div>
+      <p class="formula-save" id="formulaSaveStatus"></p>
+      <details class="formula-advanced">
+        <summary>高级：调整各项基准值（分母）</summary>
+        <div class="grid">
+          <div class="field"><label for="b-kpm">KPM 基准值</label><input id="b-kpm" type="number" min="0.01" step="0.01" inputmode="decimal"></div>
+          <div class="field"><label for="b-kd">K/D 基准值</label><input id="b-kd" type="number" min="0.01" step="0.01" inputmode="decimal"></div>
+          <div class="field"><label for="b-kills">真人击杀基准值</label><input id="b-kills" type="number" min="0.01" step="1" inputmode="decimal"></div>
+          <div class="field"><label for="b-level">等级基准值</label><input id="b-level" type="number" min="0.01" step="1" inputmode="decimal"></div>
+        </div>
+      </details>
+      <p class="hint">调整后点击「保存公式」写入云端，所有访客刷新页面后统一使用；未保存的修改只影响当前页面，刷新会丢失。</p>
+    </div>
+
+    <div class="hero">
+      <div class="hero-main">
+        <div class="hero-kicker">综合 S 值</div>
+        <div class="hero-value"><span class="score" id="score">0.0000</span></div>
+      </div>
+      <div class="hero-meta">
+        <div class="hero-weights"><span id="chip-kpm">KPM 50%</span><span id="chip-kd">K/D 40%</span><span id="chip-kills">真人击杀 5%</span><span id="chip-level">等级 5%</span></div>
+        <div class="hero-hint">四项加权 · 随输入实时更新 · 公式可自定义</div>
+      </div>
+    </div>
+    <table class="breakdown">
+      <tbody>
+        <tr><td id="lbl-kpm">KPM 贡献（50%）</td><td id="c-kpm">0.14091</td></tr>
+        <tr><td id="lbl-kd">K/D 贡献（40%）</td><td id="c-kd">0.12706</td></tr>
+        <tr><td id="lbl-kills">真人击杀贡献（5%）</td><td id="c-kills">0.00407</td></tr>
+        <tr><td id="lbl-level">等级贡献（5%）</td><td id="c-level">0.00825</td></tr>
+      </tbody>
+    </table>
+    <div class="save-actions">
+        <button type="button" class="primary" id="saveBtn">💾 保存当前记录</button>
+    </div>
+    <div class="note">注意：请使用 BF6 Tracker 玩家页面对应统计口径的数据。KPM、K/D 与击杀数均取「真人」口径（不含 AI 击杀）；若选择赛季、生涯或不同游戏模式，指标可能不同，不要混用不同范围的数据。</div>
+  </section>

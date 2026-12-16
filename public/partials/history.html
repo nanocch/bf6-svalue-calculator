@@ -1,0 +1,38 @@
+  <div id="panelHistory" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnHistory" hidden>
+  <section class="card">
+    <h2>04 / 历史记录</h2>
+    <p class="hint history-intro">历史记录公开可查看；删除选中记录需要先输入管理密码解锁。这里的解锁与 03 区域的公式编辑解锁互相独立。</p>
+    <div class="lock-panel">
+      <input id="historyPassword" type="password" placeholder="输入管理密码以解锁删除" autocomplete="current-password">
+      <button type="button" class="secondary" id="unlockHistoryBtn">解锁删除</button>
+      <button type="button" class="secondary" id="lockHistoryBtn" hidden>重新锁定</button>
+      <span class="lock-state" id="historyLockState">已锁定：可查看历史，不能删除</span>
+    </div>
+    <div class="history-search">
+      <input id="historySearch" type="text" placeholder="搜索群内名称 / EA ID" autocomplete="off">
+      <button type="button" class="secondary" id="clearHistorySearch" hidden>清除</button>
+    </div>
+    <div class="history-tools">
+      <button type="button" class="secondary" id="sortSBtn">S 值排序：降序 ↓</button>
+      <button type="button" class="secondary" id="sortTimeBtn">保存时间：最新优先 ↓</button>
+      <button type="button" class="secondary" id="refreshHistoryBtn">查询历史</button>
+      <button type="button" class="secondary danger" id="deleteSelectedBtn" disabled>删除选中 (0)</button>
+      <span class="hint" id="historyCount">尚未加载</span>
+    </div>
+    <div id="historyStatus"></div>
+    <div class="table-wrap">
+      <table class="history-table" id="historyTable">
+          <thead><tr>
+              <th class="col-select"><input type="checkbox" id="selectAllHistory" aria-label="全选"></th>
+              <th class="col-group">群内名称</th><th class="col-ea">EA ID</th><th class="th-s">S 值</th><th>平台</th>
+              <th>KPM</th><th>K/D</th><th>真人击杀</th><th>等级</th><th>保存时间</th>
+          </tr></thead>
+          <tbody><tr><td colspan="10" class="history-placeholder">尚未加载历史记录，切换到本页会自动加载</td></tr></tbody>
+      </table>
+    </div>
+    <div class="history-more" id="historyMore" hidden>
+      <button type="button" class="secondary" id="loadMoreHistoryBtn">加载更多</button>
+      <span class="hint" id="historyRenderedCount"></span>
+    </div>
+  </section>
+  </div>

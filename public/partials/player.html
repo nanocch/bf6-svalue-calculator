@@ -1,0 +1,23 @@
+  <section class="card">
+    <h2>01 / 搜索玩家</h2>
+    <form class="searchrow" id="playerSearch">
+      <input id="player" placeholder="输入 EA / Steam / PSN / Xbox 玩家 ID" autocomplete="off">
+      <button type="submit" class="primary" id="search">查询并填入</button>
+      <a class="linkbtn secondary" href="https://battlefield6tracker.com/zh/" target="_blank" rel="noopener">打开 BF6 Tracker</a>
+    </form>
+    <ul id="matches"></ul>
+    <div id="status"></div>
+    <p class="hint">如果搜索返回多个结果，请点击列表中选择正确玩家。数据来源于 BF6 Tracker 公开 API。</p>
+  </section>
+
+  <section class="card">
+    <h2>02 / 玩家数据</h2>
+    <div class="field group-field"><label for="groupName">群内名称</label><input id="groupName" type="text" placeholder="填写群内使用的名称或成员 ID"></div>
+    <div class="grid">
+      <div class="field"><label for="kpm">KPM（每分钟击杀）</label><input id="kpm" type="number" min="0" step="0.01" value="" readonly></div>
+      <div class="field"><label for="kd">K/D</label><input id="kd" type="number" min="0" step="0.01" value="" readonly></div>
+      <div class="field"><label for="kills">真人击杀 Kill</label><input id="kills" type="number" min="0" step="1" value="" readonly></div>
+      <div class="field"><label for="level">等级 Lv</label><input id="level" type="number" min="0" step="1" value="" readonly></div>
+    </div>
+    <p class="hint">查询后自动填入，战绩数据只读。KPM、K/D 与击杀数仅统计真人对手。</p>
+  </section>

@@ -1,6 +1,9 @@
 # 本地渲染/截图产物，不入库
 .shots/
 
+# 前端构建产物
+dist/
+
 # 依赖与日志
 node_modules/
 *.log
