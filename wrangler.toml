@@ -78,8 +78,12 @@ id = "10a40f91c9f344ffb636c81ee18397b8"
 # worker.js 入口用 env.ASSETS.fetch(request) 兜底返回。
 # 默认的 assets-first 行为就够用：命中静态文件时不进 Worker；/api/* 没有同名文件，
 # 所以会落到 worker.js。不需要 run_worker_first（开了会让所有请求先过 Worker，白多一次调用）。
+[build]
+command = "npm run build"
+watch_dir = ["public", "scripts"]
+
 [assets]
-directory = "./public"
+directory = "./dist"
 binding = "ASSETS"
 
 # ---------------------------------------------------------------------------

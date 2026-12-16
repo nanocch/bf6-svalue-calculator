@@ -1,0 +1,50 @@
+.searchrow {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.searchrow input {
+  flex: 1;
+  min-width: 220px;
+}
+
+#matches {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  background: #0f151b;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  max-height: 260px;
+  overflow-y: auto;
+  display: none;
+}
+
+#matches li {
+  padding: 11px 14px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+#matches li:last-child {
+  border-bottom: 0;
+}
+
+#matches li:hover {
+  background: #1f2830;
+}
+
+#matches li .meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.group-field {
+  margin-bottom: 14px;
+}

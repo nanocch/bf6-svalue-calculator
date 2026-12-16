@@ -4,6 +4,7 @@
   "private": true,
   "description": "BF6 玩家查询与 S 值计算器（Cloudflare Worker + Static Assets + KV）",
   "scripts": {
+    "build": "node scripts/build.mjs",
     "dev": "wrangler dev",
     "check": "wrangler deploy --dry-run",
     "deploy": "wrangler deploy",
